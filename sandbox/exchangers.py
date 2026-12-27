@@ -72,6 +72,8 @@ class ShellAndTube:
     def _balance(self):
         h, c = self.hot, self.cold
         for name, s in (("hot", h), ("cold", c)):
+            if "fluid" not in s and all(k in s for k in ("rho", "cp", "mu", "k")):
+                s["fluid"] = {k: s[k] for k in ("rho", "cp", "mu", "k")}  # The four properties may also stand directly in the stream.
             uei._need("fluid" in s and s.get("in") is not None, f'the {name} stream needs "fluid" and "in"')
         mean = lambda s: (s["in"] + (s["out"] if s.get("out") is not None else s["in"])) / 2
         for _ in range(30):  # Properties depend on the outlet that is being found.

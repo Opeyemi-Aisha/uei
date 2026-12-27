@@ -352,6 +352,15 @@ def instructions():
 resting = {}  # For each AI model that said no: until when, and why.
 
 
+recent = []  # The last calls to the AI, so that anyone can see in /api/about how quick it is.
+
+
+def note(model, outcome, began, detail=""):
+    recent.append({"model": model, "outcome": outcome, "seconds": round(time.time() - began), "at": time.strftime("%H:%M:%S", time.gmtime())})
+    del recent[:-20]
+    print(f"{model} {outcome} after {time.time() - began:.0f} s {detail}", flush=True)
+
+
 def pick_model(chat):
     """The best model that is not resting. Waits for one if it will be free again soon."""
     while True:
@@ -456,11 +465,11 @@ def ask_model(chat, messages, tools):
                     part["arguments"] += function.get("arguments") or ""
                     if c.get("extra_content"):  # Google's models need this back unchanged.
                         part["extra"] = {"extra_content": c["extra_content"]}
-            print(f"{model} answered in {time.time() - began:.0f} s", flush=True)
+            note(model, "answered", began)
             return chat["live"], [{**p, "id": p["id"] or secrets.token_hex(6), "by": model} for p in parts.values()]
         except urllib.error.HTTPError as error:
             said = error.read(1500).decode("utf-8", "replace")
-            print(f"{model} answered {error.code} after {time.time() - began:.0f} s: {said[:700]}", file=sys.stderr, flush=True)
+            note(model, f"said {error.code}", began, said[:700])
             refusals += 1
             wait = re.search(r'retryDelay"?:\s*"?(\d+)', said)
             pause = int(error.headers.get("Retry-After") or (wait[1] if wait else 0) or 20) + 1
@@ -478,7 +487,7 @@ def ask_model(chat, messages, tools):
             if error.code not in (400, 404, 429, 500, 502, 503, 529) or (error.code in (400, 404) and len(MODELS) == 1) or refusals > 3 * len(MODELS):
                 raise Trouble({400: "The AI model did not accept the request. Please start a new problem.", 401: "The AI key was not accepted.", 403: "The AI key was not accepted.", 404: f"The AI model {model} was not found.", 429: "The AI has reached its free limit. Please try again later."}.get(error.code, "The AI is very busy now. Please try again in a few minutes.")) from None
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
-            print(f"{model} failed after {time.time() - began:.0f} s: {error!r}", file=sys.stderr, flush=True)
+            note(model, "failed", began, repr(error))
             refusals += 1
             if refusals > 3:
                 raise Trouble("UEI could not reach its AI model. Please try again.") from None
@@ -678,7 +687,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def visitor(self):
         # Hosts and tunnels put the visitor's address here. The last entry is the one they added themselves.
-        return self.headers.get("CF-Connecting-IP") or (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
+        # Requests that come through a Cloudflare Worker of UEI's own bring the visitor's address in X-UEI-Visitor.
+        return self.headers.get("X-UEI-Visitor") or self.headers.get("CF-Connecting-IP") or (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
 
     def body(self, limit):
         size = int(self.headers.get("Content-Length") or 0)
@@ -790,7 +800,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "POST":
                 raise Refused(404, "Not found")
             elif path == "/api/about":
-                self.reply(200, {"model": MODEL.split("/")[-1].removesuffix(":free"), "version": (os.environ.get("RENDER_GIT_COMMIT") or "")[:7], "software": software(), "ready": bool(KEY) or "googleapis" not in MODEL_URL})
+                self.reply(200, {"model": MODEL.split("/")[-1].removesuffix(":free"), "version": (os.environ.get("RENDER_GIT_COMMIT") or "")[:7], "recent": recent, "software": software(), "ready": bool(KEY) or "googleapis" not in MODEL_URL})
             else:
                 file = FILES.get("/index.html" if path == "/" else path)
                 if not file:
