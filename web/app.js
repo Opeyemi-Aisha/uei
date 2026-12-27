@@ -169,7 +169,7 @@ async function solve(ask) {
     ask(e) { quiet = true; add(questions(e)); },
     run(e) { last = runCard(e); add(last.card); },
     done(e) { result = e; last.finish(e); },
-    design(e) { for (const d of answer.querySelectorAll("details[open]")) d.open = false; work.show(e); add(el("button", { type: "button", className: "made", onclick: () => view("work") }, el("b", { textContent: e.version > 1 ? `Version ${e.version} is ready` : "The design is ready" }), el("span", { textContent: e.version > 1 && e.change ? e.change : e.title }))); if (body.dataset.view === "chat") body.classList.add("new"); },
+    design(e) { for (const d of answer.querySelectorAll("details[open]")) d.open = false; work.show(e); add(el("button", { type: "button", className: "made", onclick: () => view("work") }, el("b", { textContent: e.show.some((s) => s.kind === "check" && !s.passed) ? `Version ${e.version} failed a check` : e.version > 1 ? `Version ${e.version} is ready` : "The design is ready" }), el("span", { textContent: e.version > 1 && e.change ? e.change : e.title }))); if (body.dataset.view === "chat") body.classList.add("new"); },
     answer(e) { text = e.text; add(el("div", { className: "words" }, words(text))); },
     note(e) { quiet = true; note(e.text, e.bad); },
   };

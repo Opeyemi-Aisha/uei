@@ -567,6 +567,9 @@ def carry_out(chat, name, given, tools, say):
         say(kind="run", title=title, code=code)
         chat["status"] = "Calculating the design"
         done = make_design(chat, title, str(given.get("change") or "")[:200], code, values, "UEI")
+        bad = [i["name"] for i in done["show"] if i["kind"] == "check" and not i["passed"]]
+        if done["ok"] and bad:
+            done["summary"] += f"\nThe design is not finished: it fails {', '.join(bad)[:300]}. Correct the sizes or the concept and call design again now, preferably with a search inside the script. If nothing can pass, tell the person why."
         if done["ok"] and not done["inputs"]:
             done["summary"] += "\nWarning: this design has no uei.input, so the person cannot change anything. Add inputs."
         if done["ok"] and not any(i["kind"] in ("sheet", "mesh") for i in done["show"]):
