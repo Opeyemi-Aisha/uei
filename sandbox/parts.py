@@ -159,7 +159,13 @@ class Part:
             ok &= (np.abs(self._xyz[tri[:, :3]][:, :, axis] - float(m[2])) < slack).all(1)
         if within is not None:
             a, b = np.minimum(*within), np.maximum(*within)
-            ok &= ((centre >= a - slack) & (centre <= b + slack)).all(1)
+            inside = ok & ((centre >= a - slack) & (centre <= b + slack)).all(1)
+            if ok.any() and not inside.any() and where is not None:  # A very small area can fall between elements: take the closest one.
+                away = np.linalg.norm(np.clip(centre, a, b) - centre, axis=1)
+                away[~ok] = np.inf
+                if away.min() < 2 * float(np.linalg.norm(self._xyz[tri[away.argmin(), 1]] - self._xyz[tri[away.argmin(), 0]])):
+                    inside[away <= away.min() * 1.001] = True
+            ok = inside
         uei._need(ok.any(), f"{what}: the part has no surface at {where or 'that box'}{' inside that box' if where and within else ''}. It reaches from {np.round(self.low, 4).tolist()} to {np.round(self.high, 4).tolist()} m")
         return ok
 
@@ -264,20 +270,31 @@ HELD,1,3
 
     def drawing(self, title="Part", inputs=None, note=None, sizes=()):
         """Front, top and side views with the overall sizes. inputs={"x": key, "y": key, "z": key} makes those sizes editable.
-        sizes adds dimensions in the front view: [((x, z), (x, z), "input key or None"), ...]."""
+        The front view looks at the outline of the first plate, or along y when there is none.
+        sizes adds dimensions to it: [((x, y, z), (x, y, z), "input key or None"), ...]."""
         if not hasattr(self, "edges"):
             self._build()
-        inputs = inputs or {}
+        inputs = dict(inputs or {})
         size = np.maximum(self.high - self.low, 1e-6)
+        A, B = {"xy": (0, 1), "xz": (0, 2), "yz": (1, 2)}[next((i[3] for i in self.solids if i[0] == "plate"), "xz")]
+        C = 3 - A - B
+        extra = []
+        for p, q, key in sizes:
+            p, q = [np.array([e[A], e[B]] if len(e) == 3 else e, float) for e in (p, q)]
+            axis = next((n for k, n in ((0, A), (1, B)) if abs(abs(p[k] - q[k]) - size[n]) < 1e-6 and abs(p[1 - k] - q[1 - k]) < 1e-6), None)
+            if axis is None:
+                extra.append((p, q, key))
+            elif key:
+                inputs.setdefault("xyz"[axis], key)
         s = uei.sheet(title)
         gap = 34
-        scale = min((392 - gap * 3) / (size[0] + size[1]), (262 - gap * 3) / (size[2] + size[1]))
-        scale = min(scale, 0.62 * 262 / max(size[2], 1e-6), 0.62 * 392 / max(size[0], 1e-6))
-        w, d, h = size * scale
+        scale = min((392 - gap * 3) / (size[A] + size[C]), (262 - gap * 3) / (size[B] + size[C]))
+        scale = min(scale, 0.62 * 262 / size[B], 0.62 * 392 / size[A])
+        w, d, h = size[A] * scale, size[C] * scale, size[B] * scale
         left, low = 14 + gap, 34 + gap
         if (d + low + gap + h) < 240:
             low += (240 - (d + low + gap + h)) / 2
-        views = [("Front", 0, 2, left, low + d + gap), ("Top", 0, 1, left, low), ("Side", 1, 2, left + w + gap * 1.5, low + d + gap)]
+        views = [("Front", A, B, left, low + d + gap), ("Top", A, C, left, low), ("Side", C, B, left + w + gap * 1.5, low + d + gap)]
         for name, a, b, x0, y0 in views:
             seen = set()
             for e in self.edges:
@@ -299,15 +316,15 @@ HELD,1,3
             s.text(x0 + size[a] * scale / 2, y0 + size[b] * scale + 7, name, size=3, anchor="middle", bold=True)
         mm = lambda v: f"{v * 1000:.4g}"
         x0, y0 = views[0][3], views[0][4]
-        s.dim((x0, y0), (x0 + w, y0), -9, mm(size[0]), input=inputs.get("x"))
-        s.dim((x0, y0), (x0, y0 + h), 11, mm(size[2]), input=inputs.get("z"))
+        s.dim((x0, y0), (x0 + w, y0), -9, mm(size[A]), input=inputs.get("xyz"[A]))
+        s.dim((x0, y0), (x0, y0 + h), 11, mm(size[B]), input=inputs.get("xyz"[B]))
         middle = np.array([x0 + w / 2, y0 + h / 2])
-        for p, q, key in sizes:
-            u, v = [np.array([x0 + (e[0] - self.low[0]) * scale, y0 + (e[1] - self.low[2]) * scale]) for e in (p, q)]
+        for p, q, key in extra:
+            u, v = [np.array([x0 + (e[0] - self.low[A]) * scale, y0 + (e[1] - self.low[B]) * scale]) for e in (p, q)]
             left_of = np.array([-(v - u)[1], (v - u)[0]])
             s.dim(tuple(u), tuple(v), 6 if left_of @ ((u + v) / 2 - middle) >= 0 else -6, mm(math.dist(p, q)), input=key)
         x1, y1 = views[1][3], views[1][4]
-        s.dim((x1, y1), (x1, y1 + d), 11, mm(size[1]), input=inputs.get("y"))
+        s.dim((x1, y1), (x1, y1 + d), 11, mm(size[C]), input=inputs.get("xyz"[C]))
         s.note(note or f"Sizes in mm. {self.material}, {self.mass:.3g} kg.")
         s.done()
 

@@ -143,11 +143,36 @@ function heatmap({ title, x, y, frames, times, unit, xLabel, yLabel, timeLabel }
 let shared = null;
 function studio() {
   if (!shared) {
-    const renderer = new T.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
-    renderer.outputColorSpace = T.SRGBColorSpace;
-    shared = renderer;
+    const probe = document.createElement("canvas");
+    if (!(probe.getContext("webgl2") || probe.getContext("webgl"))) return null;
+    try {
+      const renderer = new T.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+      renderer.outputColorSpace = T.SRGBColorSpace;
+      shared = renderer;
+    } catch { return null; }
   }
   return shared;
+}
+/** Draw the triangles and bars back to front on a plain canvas, for devices whose browser cannot do 3D. */
+function paint2d(canvas, group, camera, position, color, triangles, lines, ratio) {
+  const g = canvas.getContext("2d"), w = canvas.width, h = canvas.height, count = position.count, x = new Float32Array(count), y = new Float32Array(count), z = new Float32Array(count), v = new T.Vector3();
+  group.updateMatrixWorld(true); camera.updateMatrixWorld(true);
+  for (let i = 0; i < count; i++) { v.fromBufferAttribute(position, i).applyMatrix4(group.matrixWorld).project(camera); x[i] = (v.x + 1) / 2 * w; y[i] = (1 - v.y) / 2 * h; z[i] = v.z; }
+  const parts = [], c = new T.Color();
+  for (let i = 0; i < triangles.length; i += 3) parts.push([(z[triangles[i]] + z[triangles[i + 1]] + z[triangles[i + 2]]) / 3, triangles[i], triangles[i + 1], triangles[i + 2]]);
+  for (let i = 0; i < lines.length; i += 2) parts.push([(z[lines[i]] + z[lines[i + 1]]) / 2, lines[i], lines[i + 1]]);
+  parts.sort((p, q) => q[0] - p[0]);
+  g.clearRect(0, 0, w, h);
+  g.lineJoin = g.lineCap = "round";
+  for (const [, ...n] of parts) {
+    c.setRGB(...[0, 1, 2].map((k) => n.reduce((sum, i) => sum + color[3 * i + k], 0) / n.length));
+    g.fillStyle = g.strokeStyle = `#${c.getHexString()}`;
+    g.lineWidth = n.length === 3 ? ratio : 5 * ratio;
+    g.beginPath();
+    n.forEach((i, k) => (k ? g.lineTo(x[i], y[i]) : g.moveTo(x[i], y[i])));
+    if (n.length === 3) { g.closePath(); g.fill(); }
+    g.stroke();
+  }
 }
 function mesh({ title, nodes, triangles, lines, values, displacement, unit }) {
   triangles = Uint32Array.from(triangles);
@@ -197,20 +222,28 @@ function mesh({ title, nodes, triangles, lines, values, displacement, unit }) {
   Object.assign(orbit, { enableZoom: false, enablePan: false });
   canvas.style.touchAction = "pan-y";
   // Zoom so that the model fills the picture from whichever side it is seen.
-  const reach = [], away = camera.position.length(), tilt = Math.asin(camera.position.y / away);
-  for (let c = 0; c < 8; c++) { const [x, y, z] = [0, 1, 2].map((k) => (c >> k & 1 ? 0.5 : -0.5) * (high[k] - low[k]) / size); reach.push(flat ? [x, y] : [Math.hypot(x, y), Math.abs(z) * Math.cos(tilt) + Math.hypot(x, y) * Math.sin(tilt)]); }
-  const across = Math.max(...reach.map((r) => Math.abs(r[0]))), tall = Math.max(...reach.map((r) => Math.abs(r[1])));
+  const away = camera.position.length(), tilt = Math.asin(camera.position.y / away);
+  let across = 0, tall = 0;
+  for (let c = 0; c < 8; c++) {
+    const [x, y, z] = [0, 1, 2].map((k) => (c >> k & 1 ? 0.5 : -0.5) * (high[k] - low[k]) / size);
+    if (flat) { across = Math.max(across, Math.abs(x) / away); tall = Math.max(tall, Math.abs(y) / away); continue; }
+    for (let turn = 0; turn < 6.28; turn += 0.2) {
+      const u = x * Math.cos(turn) - y * Math.sin(turn), v = x * Math.sin(turn) + y * Math.cos(turn), depth = away - v * Math.cos(tilt) - z * Math.sin(tilt);
+      across = Math.max(across, Math.abs(u) / depth); tall = Math.max(tall, Math.abs(z * Math.cos(tilt) - v * Math.sin(tilt)) / depth);
+    }
+  }
   let waiting = 0;
   function draw() {
     waiting = 0;
     const w = canvas.clientWidth, h = canvas.clientHeight, ratio = Math.min(2, devicePixelRatio || 1);
     if (!w) return;
     const r = studio();
+    camera.aspect = w / h;
+    camera.fov = 2 * Math.atan(1.06 * Math.max(tall, across / camera.aspect)) * 180 / Math.PI;
+    camera.updateProjectionMatrix();
+    if (!r) { canvas.width = w * ratio; canvas.height = h * ratio; paint2d(canvas, group, camera, position, color, triangles, lines, ratio); return; }
     r.setPixelRatio(ratio);
     r.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.fov = 2 * Math.atan(1.12 * Math.max(tall, across / camera.aspect) / away) * 180 / Math.PI;
-    camera.updateProjectionMatrix();
     r.render(scene, camera);
     canvas.width = r.domElement.width; canvas.height = r.domElement.height;
     canvas.getContext("2d").drawImage(r.domElement, 0, 0);

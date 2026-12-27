@@ -185,7 +185,7 @@ def build(t):
     return q.fix("x=0").force("z=0", (0, 0, -load * 1000), within=((a - .02, 0, -1), (a, b, 1)))
 p = uei.lightest([4, 5, 6, 8, 10, 12, 15, 16, 18, 20, 25, 30], build, safety=1.5, movement=arm / 100000)
 uei.result("Thickness", p.option, "mm"); uei.check("picked", p.option in (15, 16, 18), str(p.option))
-p.report(movement=arm / 100000); p.show(); p.drawing("Wall bracket", inputs={"x": "arm_length"}, sizes=[((arm / 1000, 0), (arm / 1000, -p.option / 1000), None)])
+p.report(movement=arm / 100000); p.show(); p.drawing("Wall bracket", inputs={"x": "arm_length"}, sizes=[((arm / 1000, 0, 0), (arm / 1000, 0, -p.option / 1000), None), ((0, 0, 0), (arm / 1000, 0, 0), None)])
 '''
 CASES["Frames: against closed-form answers"] = '''
 import numpy as np
