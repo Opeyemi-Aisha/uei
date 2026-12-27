@@ -177,6 +177,16 @@ def Frame(*args, **options):
     return F(*args, **options)
 
 
+def Part(*args, **options):
+    from parts import Part as P
+    return P(*args, **options)
+
+
+def lightest(*args, **options):
+    from parts import lightest as go
+    return go(*args, **options)
+
+
 def shell_and_tube(**options):
     from exchangers import ShellAndTube
     return ShellAndTube(**options)

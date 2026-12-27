@@ -169,6 +169,24 @@ import cantera as ct, CoolProp.CoolProp as CP
 g=ct.Solution("gri30.yaml"); g.TPX=300,ct.one_atm,"CH4:1, O2:2, N2:7.52"; g.equilibrate("HP"); uei.result("flame",g.T,"K"); uei.check("methane flame",bool(abs(g.T-2226)<5))
 uei.check("water boils",abs(CP.PropsSI("T","P",101325,"Q",0,"Water")-373.124)<0.01)
 '''
+CASES["Parts: against beam theory and a published stress concentration"] = '''
+p = uei.Part("S275"); p.box((0, 0, 0), (1.0, .05, .1)).fix("x=0").force("x=1", (0, 0, -1000)); p.solve()
+uei.check("cantilever movement", abs(p.movement / (1000 / (3 * 210e9 * .05 * .1 ** 3 / 12)) - 1) < .02, str(p.movement))
+uei.check("reaction", abs(p.reaction[2] - 1000) < 5, str(p.reaction))
+h = uei.Part("S275"); h.box((0, 0, 0), (.3, .1, .01)).hole((.15, .05, -.01), (0, 0, .03), .01).fix("x=0").force("x=0.3", (20000, 0, 0)); h.solve()
+uei.check("stress beside a hole", abs(h.stress / 25e6 / 2.51 - 1) < .06, str(h.stress / 25e6))
+'''
+CASES["Parts: lightest bracket"] = '''
+arm, load = uei.input("Arm length", 200, "mm", 80, 500), uei.input("Load", 2, "kN", .1, 20)
+def build(t):
+    a, b, t = arm / 1000, .05, t / 1000
+    q = uei.Part("S275"); q.plate([(0, -.15), (0, 0), (a, 0), (a, -t), (t, -t), (t, -.15)], b, "xz").round_edge((t, b / 2, -t), t)
+    q.hole((-.01, b / 2, -.06), (.08, 0, 0), .0055).hole((-.01, b / 2, -.12), (.08, 0, 0), .0055)
+    return q.fix("x=0").force("z=0", (0, 0, -load * 1000), within=((a - .02, 0, -1), (a, b, 1)))
+p = uei.lightest([4, 5, 6, 8, 10, 12, 15, 16, 18, 20, 25, 30], build, safety=1.5, movement=arm / 100000)
+uei.result("Thickness", p.option, "mm"); uei.check("picked", p.option in (15, 16, 18), str(p.option))
+p.report(movement=arm / 100000); p.show(); p.drawing("Wall bracket", inputs={"x": "arm_length"}, sizes=[((arm / 1000, 0), (arm / 1000, -p.option / 1000), None)])
+'''
 CASES["Frames: against closed-form answers"] = '''
 import numpy as np
 q, L, E = 10e3, 6.0, 210e9

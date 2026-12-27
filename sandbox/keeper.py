@@ -61,7 +61,7 @@ def work(seconds):
 
 
 def main():
-    for name in ("scipy.optimize", "scipy.sparse.linalg", "scipy.spatial", "frames", "sheets", "exchangers", "ht.conv_tube_bank", "CoolProp.CoolProp", "ezdxf", "ezdxf.addons"):
+    for name in ("scipy.optimize", "scipy.sparse.linalg", "scipy.spatial", "frames", "parts", "sheets", "exchangers", "ht.conv_tube_bank", "CoolProp.CoolProp", "ezdxf", "ezdxf.addons"):
         try:
             __import__(name)
         except ImportError:

@@ -517,8 +517,10 @@ def design_note(chat):
 
 
 def make_design(chat, title, change, code, values, who):
-    """Run a design script. It only becomes the design if it runs."""
+    """Run a design script. It only becomes the design if it runs and has something to show."""
     done = run_code(code, lambda: chat["stop"], values)
+    if done["ok"] and not any(i["kind"] in ("sheet", "sketch", "mesh", "result") for i in done["show"]):
+        done.update(ok=False, summary="The run failed: this script shows no result and no drawing, so it is not a design. Use run for trials, and call design with the complete script.\n" + done["summary"])
     if done["ok"]:
         used = {i["key"]: i["value"] for i in done["inputs"] if str(i["value"]) != str(i["first"])}
         del chat["designs"][chat["at_design"] + 1:]
