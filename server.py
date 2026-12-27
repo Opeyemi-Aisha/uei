@@ -5,8 +5,10 @@ Settings are environment variables. See README.md.
 import base64
 import hashlib
 import hmac
+import http.client
 import json
 import os
+import queue
 import re
 import secrets
 import select
@@ -28,6 +30,7 @@ MODEL_URL = (os.environ.get("UEI_MODEL_URL") or "https://generativelanguage.goog
 MODEL = os.environ.get("UEI_MODEL") or "gemini-3.8-flash"
 # The free AI allows few requests a day for each model and is often busy, so UEI moves on to the next of these.
 OTHERS = os.environ.get("UEI_OTHER_MODELS", "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite" if not os.environ.get("UEI_MODEL") else "")
+THINKING = os.environ.get("UEI_THINKING", "low" if "googleapis" in MODEL_URL else "")  # How long Google's models think: low, medium or high.
 MODELS = [MODEL, *(m.strip() for m in OTHERS.split(",") if m.strip() and m.strip() != MODEL)]
 KEY = os.environ.get("UEI_MODEL_KEY", "")
 SECRET = (os.environ.get("UEI_SECRET") or KEY or secrets.token_hex(32)).encode()  # Signs saved designs.
@@ -388,6 +391,39 @@ def next_day():
     return now - now % 86400 + 8 * 3600 + (86400 if now % 86400 >= 8 * 3600 else 0) + 60
 
 
+def stream(body, headers, stopped, patience=200):
+    """The lines of the reply, as they come. Gives up at once when the person stops, or when nothing comes for a long time."""
+    box = queue.Queue()
+
+    def fetch():
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{MODEL_URL}/chat/completions", body, headers), timeout=patience) as reply:
+                for raw in reply:
+                    box.put(raw)
+                    if stopped():
+                        return
+            box.put(None)
+        except Exception as error:
+            box.put(error)
+    threading.Thread(target=fetch, daemon=True).start()
+    heard = time.time()
+    while True:
+        if stopped():
+            raise Stopped
+        try:
+            got = box.get(timeout=0.25)
+        except queue.Empty:
+            if time.time() - heard > patience:
+                raise TimeoutError("nothing came from the AI model") from None
+            continue
+        heard = time.time()
+        if got is None:
+            return
+        if isinstance(got, Exception):
+            raise got
+        yield got
+
+
 def ask_model(chat, messages, tools):
     """One reply from an AI model, collected as it arrives, and which model gave it."""
     headers = {"Content-Type": "application/json", "User-Agent": "UEI/0.6"} | ({"Authorization": f"Bearer {KEY}"} if KEY else {})
@@ -395,34 +431,31 @@ def ask_model(chat, messages, tools):
     while True:
         model = pick_model(chat)
         chat["status"] = usual
-        body = json.dumps({"model": model, "messages": for_model(messages, model), "tools": tools, "stream": True}).encode()
+        body = json.dumps({"model": model, "messages": for_model(messages, model), "tools": tools, "stream": True, **({"reasoning_effort": THINKING} if THINKING else {})}).encode()
         text, parts, began = "", {}, time.time()
         try:
-            with urllib.request.urlopen(urllib.request.Request(f"{MODEL_URL}/chat/completions", body, headers), timeout=600) as reply:
-                for raw in reply:
-                    if chat["stop"]:
-                        raise Stopped
-                    line = raw.decode("utf-8", "replace").strip()
-                    if not line.startswith("data:") or line == "data: [DONE]":
-                        continue
-                    chunk = json.loads(line[5:])
-                    if chunk.get("error"):
-                        raise RuntimeError(str(chunk["error"])[:400])
-                    delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
-                    text += delta.get("content") or ""
-                    chat["live"] = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
-                    for n, c in enumerate(delta.get("tool_calls") or []):
-                        function = c.get("function") or {}
-                        chat["status"] = {"plan": "Planning", "ask": "Preparing a question", "design": "Writing the design", "dwsim": "Preparing DWSIM"}.get(function.get("name") or "", chat["status"])
-                        at = c.get("index", n)
-                        if at in parts and c.get("id") and parts[at]["id"] and c["id"] != parts[at]["id"]:
-                            at = max(parts) + 1  # Some services give every call the same index.
-                        part = parts.setdefault(at, {"id": "", "name": "", "arguments": "", "extra": {}})
-                        part["id"] = c.get("id") or part["id"]
-                        part["name"] += function.get("name") or ""
-                        part["arguments"] += function.get("arguments") or ""
-                        if c.get("extra_content"):  # Google's models need this back unchanged.
-                            part["extra"] = {"extra_content": c["extra_content"]}
+            for raw in stream(body, headers, lambda: chat["stop"]):
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:") or line == "data: [DONE]":
+                    continue
+                chunk = json.loads(line[5:])
+                if chunk.get("error"):
+                    raise RuntimeError(str(chunk["error"])[:400])
+                delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
+                text += delta.get("content") or ""
+                chat["live"] = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
+                for n, c in enumerate(delta.get("tool_calls") or []):
+                    function = c.get("function") or {}
+                    chat["status"] = {"plan": "Planning", "ask": "Preparing a question", "design": "Writing the design", "dwsim": "Preparing DWSIM"}.get(function.get("name") or "", chat["status"])
+                    at = c.get("index", n)
+                    if at in parts and c.get("id") and parts[at]["id"] and c["id"] != parts[at]["id"]:
+                        at = max(parts) + 1  # Some services give every call the same index.
+                    part = parts.setdefault(at, {"id": "", "name": "", "arguments": "", "extra": {}})
+                    part["id"] = c.get("id") or part["id"]
+                    part["name"] += function.get("name") or ""
+                    part["arguments"] += function.get("arguments") or ""
+                    if c.get("extra_content"):  # Google's models need this back unchanged.
+                        part["extra"] = {"extra_content": c["extra_content"]}
             print(f"{model} answered in {time.time() - began:.0f} s", flush=True)
             return chat["live"], [{**p, "id": p["id"] or secrets.token_hex(6), "by": model} for p in parts.values()]
         except urllib.error.HTTPError as error:
@@ -444,9 +477,13 @@ def ask_model(chat, messages, tools):
                     resting[model] = (time.time() + 30, "refused")
             if error.code not in (400, 404, 429, 500, 502, 503, 529) or (error.code in (400, 404) and len(MODELS) == 1) or refusals > 3 * len(MODELS):
                 raise Trouble({400: "The AI model did not accept the request. Please start a new problem.", 401: "The AI key was not accepted.", 403: "The AI key was not accepted.", 404: f"The AI model {model} was not found.", 429: "The AI has reached its free limit. Please try again later."}.get(error.code, "The AI is very busy now. Please try again in a few minutes.")) from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError, ValueError) as error:
-            print(f"The model call failed: {error!r}", file=sys.stderr)
-            raise Trouble("UEI could not reach its AI model. Please try again.") from None
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
+            print(f"{model} failed after {time.time() - began:.0f} s: {error!r}", file=sys.stderr, flush=True)
+            refusals += 1
+            if refusals > 3:
+                raise Trouble("UEI could not reach its AI model. Please try again.") from None
+            chat["live"] = ""
+            resting[model] = (time.time() + (60 if len(MODELS) > 1 else 5), "failed")
 
 
 def current(chat):
@@ -753,7 +790,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command == "POST":
                 raise Refused(404, "Not found")
             elif path == "/api/about":
-                self.reply(200, {"model": MODEL.split("/")[-1].removesuffix(":free"), "software": software(), "ready": bool(KEY) or "googleapis" not in MODEL_URL})
+                self.reply(200, {"model": MODEL.split("/")[-1].removesuffix(":free"), "version": (os.environ.get("RENDER_GIT_COMMIT") or "")[:7], "software": software(), "ready": bool(KEY) or "googleapis" not in MODEL_URL})
             else:
                 file = FILES.get("/index.html" if path == "/" else path)
                 if not file:
