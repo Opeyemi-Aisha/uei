@@ -13,6 +13,7 @@ Render builds UEI and gives it a public link. Nothing runs on your computer.
 ## Good to know
 
 - The free Render server is small and sleeps when nobody uses it. The first visit after that takes a minute or more.
+- The free Google AI allows only a small number of requests a day for each model. UEI moves to the next model in `UEI_OTHER_MODELS` when one is busy or used up. Billing on the Google key removes most of that limit.
 - DWSIM needs a server with at least 2 GB of memory. On such a server, add the variable `DWSIM` with the value `yes` and deploy again.
 - The DWSIM MCP endpoint should remain bound to 127.0.0.1:5901. UEI does this and makes a new private token each time it starts.
 - Another AI can be used by setting `UEI_MODEL_URL`, `UEI_MODEL` and `UEI_MODEL_KEY`. It must accept the OpenAI format.

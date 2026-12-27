@@ -26,6 +26,9 @@ HERE = Path(__file__).resolve().parent
 WEB, SANDBOX = HERE / "web", HERE / "sandbox"
 MODEL_URL = (os.environ.get("UEI_MODEL_URL") or "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 MODEL = os.environ.get("UEI_MODEL") or "gemini-3.8-flash"
+# The free AI allows few requests a day for each model and is often busy, so UEI moves on to the next of these.
+OTHERS = os.environ.get("UEI_OTHER_MODELS", "gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash,gemini-3.5-flash-lite" if not os.environ.get("UEI_MODEL") else "")
+MODELS = [MODEL, *(m.strip() for m in OTHERS.split(",") if m.strip() and m.strip() != MODEL)]
 KEY = os.environ.get("UEI_MODEL_KEY", "")
 SECRET = (os.environ.get("UEI_SECRET") or KEY or secrets.token_hex(32)).encode()  # Signs saved designs.
 DWSIM_PROGRAM = Path(os.environ.get("UEI_DWSIM", "/opt/dwsim-mcp/dwsim-mcp"))
@@ -343,12 +346,57 @@ def instructions():
     return text, TOOLS + ([DWSIM_TOOL] if tools else [])
 
 
+resting = {}  # For each AI model that said no: until when, and why.
+
+
+def pick_model(chat):
+    """The best model that is not resting. Waits for one if it will be free again soon."""
+    while True:
+        now = time.time()
+        for m in MODELS:
+            if resting.get(m, (0, ""))[0] <= now:
+                return m
+        soonest, why = min(resting[m] for m in MODELS)
+        if soonest - now > 90:
+            raise Trouble("UEI has used all of its free AI for today. Please come back tomorrow. You can still open your designs and change their values, because that does not need the AI.")
+        chat["status"] = "Waiting a moment for the AI"
+        for _ in range(int((soonest - now) * 4) + 1):
+            if chat["stop"]:
+                raise Stopped
+            time.sleep(0.25)
+
+
+def for_model(messages, model):
+    """The conversation as this model must receive it. Google signs what each model thought, and another model needs a stand-in for that."""
+    out = []
+    for m in messages:
+        if m.get("tool_calls"):
+            calls = []
+            for c in m["tool_calls"]:
+                c = dict(c)
+                if c.pop("by", model) != model and "googleapis" in MODEL_URL:
+                    c["extra_content"] = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+                calls.append(c)
+            m = {**m, "tool_calls": calls}
+        out.append(m)
+    return out
+
+
+def next_day():
+    """When Google's free allowance starts again: midnight in California, which is 8 in the morning UTC or an hour earlier."""
+    now = time.time()
+    return now - now % 86400 + 8 * 3600 + (86400 if now % 86400 >= 8 * 3600 else 0) + 60
+
+
 def ask_model(chat, messages, tools):
-    """One reply from the model, collected as it arrives. Waits politely when the free limit is reached."""
-    body = json.dumps({"model": MODEL, "messages": messages, "tools": tools, "stream": True}).encode()
+    """One reply from an AI model, collected as it arrives, and which model gave it."""
     headers = {"Content-Type": "application/json", "User-Agent": "UEI/0.6"} | ({"Authorization": f"Bearer {KEY}"} if KEY else {})
-    for attempt in range(5):
-        text, parts = "", {}
+    usual, refusals = chat["status"], 0
+    while True:
+        model = pick_model(chat)
+        chat["status"] = usual
+        body = json.dumps({"model": model, "messages": for_model(messages, model), "tools": tools, "stream": True}).encode()
+        text, parts, began = "", {}, time.time()
         try:
             with urllib.request.urlopen(urllib.request.Request(f"{MODEL_URL}/chat/completions", body, headers), timeout=600) as reply:
                 for raw in reply:
@@ -375,20 +423,27 @@ def ask_model(chat, messages, tools):
                         part["arguments"] += function.get("arguments") or ""
                         if c.get("extra_content"):  # Google's models need this back unchanged.
                             part["extra"] = {"extra_content": c["extra_content"]}
-            return chat["live"], [{**p, "id": p["id"] or secrets.token_hex(6)} for p in parts.values()]
+            print(f"{model} answered in {time.time() - began:.0f} s", flush=True)
+            return chat["live"], [{**p, "id": p["id"] or secrets.token_hex(6), "by": model} for p in parts.values()]
         except urllib.error.HTTPError as error:
             said = error.read(1500).decode("utf-8", "replace")
-            print(f"The model service answered {error.code}: {said[:700]}", file=sys.stderr)
-            if error.code not in (429, 500, 502, 503, 529) or attempt == 4:
-                raise Trouble({400: "The AI model did not accept the request. Please start a new problem.", 401: "The AI key was not accepted.", 403: "The AI key was not accepted.", 404: f"The AI model {MODEL} was not found.", 429: "The AI has reached its free limit. Please try again later."}.get(error.code, "The AI model is not answering. Please try again.")) from None
+            print(f"{model} answered {error.code} after {time.time() - began:.0f} s: {said[:700]}", file=sys.stderr, flush=True)
+            refusals += 1
             wait = re.search(r'retryDelay"?:\s*"?(\d+)', said)
-            pause = min(65, int(error.headers.get("Retry-After") or (wait[1] if wait else 0) or 12 * (attempt + 1)) + 1)
-            chat["status"] = "Waiting for the AI's free limit" if error.code == 429 else "Waiting for the AI"
-            for _ in range(pause * 4):
-                if chat["stop"]:
-                    raise Stopped from None
-                time.sleep(0.25)
-            chat["status"] = "Working on it"
+            pause = int(error.headers.get("Retry-After") or (wait[1] if wait else 0) or 20) + 1
+            if error.code == 429 and re.search(r"PerDay|limit: 0\b", said):
+                resting[model] = (next_day(), "day")
+            elif error.code == 429:
+                resting[model] = (time.time() + min(pause, 80), "minute")
+            elif error.code in (500, 502, 503, 529):
+                resting[model] = (time.time() + min(pause, 60), "busy")
+            elif error.code in (400, 404) and len(MODELS) > 1:
+                if error.code == 404:
+                    resting[model] = (next_day(), "missing")
+                else:
+                    resting[model] = (time.time() + 30, "refused")
+            if error.code not in (400, 404, 429, 500, 502, 503, 529) or (error.code in (400, 404) and len(MODELS) == 1) or refusals > 3 * len(MODELS):
+                raise Trouble({400: "The AI model did not accept the request. Please start a new problem.", 401: "The AI key was not accepted.", 403: "The AI key was not accepted.", 404: f"The AI model {model} was not found.", 429: "The AI has reached its free limit. Please try again later."}.get(error.code, "The AI is very busy now. Please try again in a few minutes.")) from None
         except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError, ValueError) as error:
             print(f"The model call failed: {error!r}", file=sys.stderr)
             raise Trouble("UEI could not reach its AI model. Please try again.") from None
@@ -435,6 +490,7 @@ def carry_out(chat, name, given, tools, say):
         fields, steps = ([str(v)[:160] for v in given[k]][:8] for k in ("disciplines", "steps"))
         say(kind="plan", disciplines=fields, steps=steps)
         chat["disciplines"] = fields
+        chat["status"] = "Working out the design"
         return "The person sees the plan. Carry on now.", False
     if name == "ask":
         questions = [{"question": str(q["question"])[:300], "unit": str(q.get("unit") or "")[:20], "suggestion": str(q.get("suggestion") or "")[:120], "options": [str(o)[:120] for o in q.get("options") or []][:6]} for q in given["questions"]][:6]
@@ -508,7 +564,7 @@ def solve(chat, words):
                 return
             if reply:
                 say(kind="say", text=reply)
-            messages.append({"role": "assistant", "content": reply or None, "tool_calls": [{**c["extra"], "id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]})
+            messages.append({"role": "assistant", "content": reply or None, "tool_calls": [{**c["extra"], "id": c["id"], "type": "function", "by": c.get("by"), "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]})
             for c in calls:
                 if chat["stop"]:
                     raise Stopped

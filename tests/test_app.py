@@ -33,6 +33,8 @@ class Model(Quiet):
     def do_POST(self):
         q = self.body(); m = q["messages"]; seen.append((self.headers["Authorization"], q))
         words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[The design in the workspace")[0]
+        if "busy" in words and q["model"] != "backup":
+            self.send_response(503); self.end_headers(); return
         if "limit" in words and not limited[0]:
             limited[0] = 1; self.send_response(429); self.send_header("Retry-After", "1"); self.end_headers(); return
         self.send_response(200); self.end_headers()
@@ -58,7 +60,7 @@ class Model(Quiet):
 
 if __name__ == "__main__":
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9931), Model).serve_forever, daemon=True).start()
-    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9931", "UEI_MODEL": "vendor/stand-in:free", "UEI_MODEL_KEY": "top-secret", "UEI_HOURLY_LIMIT": "500" if "--serve" in sys.argv else "13"}
+    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9931", "UEI_MODEL": "vendor/stand-in:free", "UEI_OTHER_MODELS": "backup", "UEI_MODEL_KEY": "top-secret", "UEI_HOURLY_LIMIT": "500" if "--serve" in sys.argv else "14"}
     server = subprocess.Popen([sys.executable, str(ROOT / "server.py")], env=env, stdout=subprocess.DEVNULL)
 
     def call(path, body=None, raw=None):
@@ -114,6 +116,7 @@ if __name__ == "__main__":
             _, e = ask(word); d = next(x for x in e if x["kind"] == "design"); assert passed(d), [s for s in d["show"] if s["kind"] == "check"]
         _, e = ask("secret"); assert "ermission" in str(e) and "top-secret" not in str(e), e
         _, e = ask("why, up to the limit"); assert kinds(e) == ["answer"]
+        _, e = ask("why, while the first AI is busy"); assert kinds(e) == ["answer"] and seen[-1][1]["model"] == "backup"
         _, e = ask("plate", stop_after=8); assert e[-1] == {"kind": "note", "text": "Stopped.", "bad": False}, e[-1]
         assert seen[-1][0] == "Bearer top-secret" and any("thought_signature" in str(s[1]["messages"]) for s in seen)
         while (last := call("/api/chat", {"text": "x"})[0]) in (200, 503): time.sleep(.3)
