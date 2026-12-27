@@ -1,0 +1,727 @@
+"""UEI: an AI that designs with real engineering programs. This serves the page, talks to the AI model and runs the programs.
+
+Settings are environment variables. See README.md.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WEB, SANDBOX = HERE / "web", HERE / "sandbox"
+MODEL_URL = (os.environ.get("UEI_MODEL_URL") or "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
+MODEL = os.environ.get("UEI_MODEL") or "gemini-3.8-flash"
+KEY = os.environ.get("UEI_MODEL_KEY", "")
+SECRET = (os.environ.get("UEI_SECRET") or KEY or secrets.token_hex(32)).encode()  # Signs saved designs.
+DWSIM_PROGRAM = Path(os.environ.get("UEI_DWSIM", "/opt/dwsim-mcp/dwsim-mcp"))
+DWSIM_URL, DWSIM_TOKEN = "http://127.0.0.1:5901/mcp", secrets.token_urlsafe(24)
+PORT = int(os.environ.get("PORT") or 8080)
+HOURLY = int(os.environ.get("UEI_HOURLY_LIMIT") or 30)  # messages per visitor per hour
+EDITS = int(os.environ.get("UEI_EDIT_LIMIT") or 300)  # design changes per visitor per hour, which need no AI
+DAILY = int(os.environ.get("UEI_DAILY_LIMIT") or 400)  # messages in total per day
+RUN_SECONDS = int(os.environ.get("UEI_RUN_SECONDS") or 180)
+SLOTS = int(os.environ.get("UEI_AT_ONCE") or 1)  # simulations running at the same moment
+
+KINDS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".ttf": "font/ttf", ".woff2": "font/woff2", ".txt": "text/plain; charset=utf-8"}
+FILES = {"/" + p.relative_to(WEB).as_posix(): p for p in WEB.rglob("*") if p.is_file() and p.suffix in KINDS}
+POLICY = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://huggingface.co"
+
+chats, asked, edited, lock = {}, [], [], threading.Lock()
+free_slots, slot_ready = list(range(SLOTS)), threading.Condition()
+
+
+class Refused(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class Stopped(Exception):
+    pass
+
+
+class Trouble(Exception):
+    """A problem that is explained to the visitor in these words."""
+
+
+# ---------- Running the engineering programs ----------
+
+def memory_limit():
+    """Most of this machine's memory, so that a big model fails by itself and does not take UEI down."""
+    total = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
+    try:
+        total = min(total, int(Path("/sys/fs/cgroup/memory.max").read_text()))
+    except (OSError, ValueError):
+        pass
+    return int(min(total - 90_000_000, total * 0.75) / SLOTS)
+
+
+def clear_out(user):
+    """End every process that a simulation left behind."""
+    for entry in Path("/proc").iterdir():
+        try:
+            if entry.name.isdigit() and entry.stat().st_uid == user:
+                os.kill(int(entry.name), signal.SIGKILL)
+        except (OSError, ProcessLookupError):
+            pass
+
+
+keepers = {}  # One for each slot. See sandbox/keeper.py.
+warm = set()  # The slots whose keeper has loaded its libraries.
+
+
+def keeper(slot):
+    """The process that holds the engineering libraries ready. It gets none of this server's secrets."""
+    if slot not in keepers or keepers[slot].poll() is not None:
+        env = {"PATH": f"{Path(sys.executable).parent}:/usr/local/bin:/usr/bin:/bin", "HOME": "/nonexistent", "LANG": "C.UTF-8", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+        warm.discard(slot)
+        keepers[slot] = subprocess.Popen([sys.executable, str(SANDBOX / "keeper.py")], cwd="/", env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+    return keepers[slot]
+
+
+def failed(why):
+    return {"ok": False, "show": [], "files": [], "used": [], "inputs": [], "summary": f"The run failed: {why}"}
+
+
+def run_code(code, stopped=lambda: False, values=None):
+    """Run the AI's Python in the sandbox, once, and throw that sandbox away."""
+    with slot_ready:
+        while not free_slots:
+            if stopped():
+                raise Stopped
+            slot_ready.wait(0.5)
+        slot = free_slots.pop()
+    user, folder, helper, said = 20000 + slot, Path(tempfile.mkdtemp(prefix="uei-run-")), None, b""
+    try:
+        (folder / "job.json").write_text(json.dumps({"code": code, "values": values or {}}))
+        os.chown(folder, user, user)
+        helper = keeper(slot)
+        helper.stdin.write(json.dumps({"folder": str(folder), "user": user, "memory": memory_limit(), "seconds": RUN_SECONDS}).encode() + b"\n")
+        end = time.time() + RUN_SECONDS + (0 if slot in warm else 300)  # A small free server needs a few minutes to load its libraries the first time.
+        while b"done" not in said:
+            if stopped():
+                raise Stopped
+            if time.time() > end:
+                return failed(f"it was still working after {RUN_SECONDS} seconds. Use a coarser mesh or fewer steps.")
+            if select.select([helper.stdout], [], [], 0.1)[0]:
+                more = helper.stdout.read(200)
+                if not more:
+                    keepers.pop(slot).wait()
+                    warm.discard(slot)
+                    return failed("the server had to restart its engineering programs. Try again.")
+                if b"ready" in more:
+                    warm.add(slot)
+                    end = time.time() + RUN_SECONDS
+                said += more
+        helper = None
+        out = folder / "uei-output.json"
+        # The file comes from the sandbox, so it is only read if it is an ordinary file of a sensible size.
+        if out.is_symlink() or not out.is_file() or out.stat().st_size > 60_000_000:
+            said = (folder / "errors.txt").read_bytes()[-600:].decode(errors="replace").strip().splitlines()
+            print("A simulation ended without output:", said[-3:], file=sys.stderr)
+            return failed("the program was ended early, most likely because it used too much memory. Use a smaller model.")
+        return json.loads(out.read_text())
+    finally:
+        clear_out(user)
+        if helper and helper.poll() is None:  # Stopped early: wait until the keeper has seen that the job is gone.
+            while b"done" not in said and select.select([helper.stdout], [], [], 10)[0]:
+                said += helper.stdout.read(200) or b"done"
+        shutil.rmtree(folder, ignore_errors=True)
+        with slot_ready:
+            free_slots.append(slot)
+            slot_ready.notify()
+
+
+# ---------- DWSIM, through its own AI connection ----------
+
+DWSIM_ALLOWED = {f"dwsim_{t}" for t in (
+    "flowsheet_check flowsheet_summary flowsheet_list_objects flowsheet_degrees_of_freedom thermo_add_compounds thermo_list_compounds thermo_list_property_packages "
+    "thermo_set_property_package stream_add_material stream_add_energy stream_set_conditions stream_get_results unitop_add unitop_connect unitop_set unitop_get_results "
+    "unitop_list_types solve_run solve_diagnostics reaction_add_conversion reaction_add_equilibrium reaction_list reactionset_create reactor_set_compounds explain_result").split()}
+dwsim_state = {"at": 0.0, "tools": None, "on": False}
+
+
+def start_dwsim():
+    """Keep DWSIM running beside UEI, reachable only from inside this server."""
+    roomy = memory_limit() * SLOTS > 1_000_000_000
+    if not DWSIM_PROGRAM.exists() or os.environ.get("UEI_DWSIM_OFF") or not roomy:
+        print("DWSIM is off:", "not installed" if not DWSIM_PROGRAM.exists() else "switched off" if roomy else "this server has too little memory for it", flush=True)
+        return
+    dwsim_state["on"] = True
+
+    def keep():
+        home = tempfile.mkdtemp(prefix="dwsim-")
+        os.chown(home, 19999, 19999)
+        while True:
+            began = time.time()
+            subprocess.run([str(DWSIM_PROGRAM), "--http", "--host", "127.0.0.1", "--port", "5901", "--token", DWSIM_TOKEN], cwd=home, env={"PATH": "/usr/bin:/bin", "HOME": home, "LANG": "C.UTF-8"}, stdin=subprocess.DEVNULL, user=19999, group=19999, extra_groups=[])
+            dwsim_state.update(at=0.0, tools=None)
+            time.sleep(5 if time.time() - began > 60 else 60)
+    threading.Thread(target=keep, daemon=True).start()
+
+
+def dwsim_rpc(method, params, timeout=30):
+    headers = {"Content-Type": "application/json", "X-MCP-Token": DWSIM_TOKEN}
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    with urllib.request.urlopen(urllib.request.Request(DWSIM_URL, body, headers), timeout=timeout) as reply:
+        answer = json.loads(reply.read())
+    if answer.get("error"):
+        raise RuntimeError(answer["error"].get("message", "DWSIM refused the command"))
+    return answer["result"]
+
+
+def dwsim_tools():
+    """The DWSIM commands UEI may use, or None when DWSIM is not connected. Checked at most once a minute."""
+    if not dwsim_state["on"]:
+        return None
+    if time.time() - dwsim_state["at"] > 60:
+        dwsim_state["at"] = time.time()
+        try:
+            dwsim_rpc("initialize", {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "UEI", "version": "0.6"}}, 5)
+            dwsim_state["tools"] = [t for t in dwsim_rpc("tools/list", {}, 10)["tools"] if t["name"] in DWSIM_ALLOWED] or None
+        except Exception as error:
+            print(f"DWSIM is not reachable: {error!r}", file=sys.stderr)
+            dwsim_state["tools"] = None
+    return dwsim_state["tools"]
+
+
+def dwsim_call(name, arguments, timeout=RUN_SECONDS):
+    result = dwsim_rpc("tools/call", {"name": name, "arguments": arguments}, timeout)
+    text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = {"text": text}
+    failed = bool(result.get("isError")) or (isinstance(data, dict) and bool(data.get("error")))
+    return not failed, data
+
+
+def dwsim_run(chat, steps):
+    """Carry out a list of DWSIM commands in order, stopping at the first that fails."""
+    done, told = [], []
+    if not isinstance(steps, list) or not 1 <= len(steps) <= 80:
+        return {"ok": False, "steps": [], "image": None, "summary": "The run failed: steps must be a list of 1 to 80 commands."}
+    ok, solved, image = True, False, None
+    if steps[0].get("command") == "new_flowsheet" or not chat.get("flowsheet"):
+        _, made = dwsim_call("dwsim_flowsheet_create", {"name": "UEI"})
+        dwsim_close(chat)
+        chat["flowsheet"] = made["flowsheet_id"]
+        told.append("Started a new, empty flowsheet.")
+    for step in steps:
+        if chat["stop"]:
+            raise Stopped
+        name, arguments = str(step.get("command", "")), step.get("arguments") or {}
+        if name == "new_flowsheet":
+            continue
+        full = name if name.startswith("dwsim_") else f"dwsim_{name}"
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except ValueError:
+                arguments = None
+        if full not in DWSIM_ALLOWED or not isinstance(arguments, dict):
+            ok, data = False, {"error": f"{name} is not a command UEI can use, or its arguments are not an object"}
+        else:
+            try:
+                ok, data = dwsim_call(full, {**arguments, "flowsheet_id": chat["flowsheet"]})
+            except Exception as error:
+                ok, data = False, {"error": str(error)}
+        if full == "dwsim_solve_run" and isinstance(data, dict):
+            solved = True
+            ok = ok and data.get("ok") is not False
+        if full == "dwsim_flowsheet_check" and isinstance(data, dict) and data.get("ready") is False:
+            ok = False
+        text = json.dumps(data, ensure_ascii=False)
+        shown = {k: v for k, v in arguments.items() if k != "flowsheet_id"}
+        done.append({"command": full[6:].replace("_", " "), "with": json.dumps(shown, ensure_ascii=False)[:400], "ok": ok, "said": text[:1500] if not ok or "results" in full else ""})
+        told.append(f"{'OK' if ok else 'FAILED'} {full[6:]}: {text[:3500]}")
+        if not ok:
+            told.append("Stopped here. The flowsheet still holds the steps before this one. Fix the cause and carry on, or start again with new_flowsheet.")
+            break
+    if solved:
+        try:
+            good, data = dwsim_call("dwsim_graphic_screenshot", {"flowsheet_id": chat["flowsheet"]}, 60)
+            raw = base64.b64decode(data["base64_png"]) if good else b""
+            image = data["base64_png"] if raw[:8] == b"\x89PNG\r\n\x1a\n" and len(raw) < 6_000_000 else None
+        except Exception as error:
+            print(f"DWSIM could not draw the flowsheet: {error!r}", file=sys.stderr)
+    return {"ok": ok, "steps": done, "image": image, "summary": "\n".join(told)[:24000]}
+
+
+def dwsim_close(chat):
+    if chat.get("flowsheet"):
+        try:
+            dwsim_call("dwsim_flowsheet_close", {"flowsheet_id": chat.pop("flowsheet")}, 15)
+        except Exception:
+            pass
+
+
+# ---------- What is connected ----------
+
+def find_software():
+    """Ask each program for its version, so the page only names what is really here."""
+    found = []
+    def ask(command, pattern):
+        try:
+            said = subprocess.run(command, capture_output=True, text=True, timeout=60, cwd="/tmp", stdin=subprocess.DEVNULL, env={**os.environ, "PWD": "/tmp", "WM_PROJECT_DIR": "/usr/share/openfoam"})
+            return (re.search(pattern, said.stdout + said.stderr) or [None, None])[1]
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    python = lambda code: ask([sys.executable, "-c", code], r"v=([\w.]+)")
+    for name, does, version in (
+        ("CalculiX", "Structures, vibration, heat", ask(["ccx", "-v"], r"ersion ([\d.]+)")),
+        ("Gmsh", "3D shapes and meshes", python("import gmsh;print('v='+gmsh.GMSH_API_VERSION)")),
+        ("OpenFOAM", "Fluid flow", ask(["icoFoam", "-help"], r"\((\d{4})\)")),
+        ("ngspice", "Electric circuits", ask(["ngspice", "-v"], r"ngspice-([\d.]+)")),
+        ("EPANET", "Water networks", python("import epanet.toolkit,importlib.metadata as m;print('v='+m.version('owa-epanet'))")),
+        ("Cantera", "Combustion and chemistry", python("import cantera;print('v='+cantera.__version__)")),
+        ("CoolProp", "Fluid properties", python("import CoolProp;print('v='+CoolProp.__version__)")),
+    ):
+        if version is not None and version is not False:
+            found.append({"name": name, "does": does, "version": version})
+    return found
+
+
+SOFTWARE = []
+
+
+def software():
+    return SOFTWARE + ([{"name": "DWSIM", "does": "Process plants", "version": ""}] if dwsim_tools() else [])
+
+
+# ---------- The AI ----------
+
+PROMPT = (HERE / "prompt.txt").read_text()
+def tool(name, description, **fields):
+    required = [k for k, v in fields.items() if not v.pop("optional", False)]
+    return {"type": "function", "function": {"name": name, "description": description, "parameters": {"type": "object", "properties": fields, "required": required}}}
+
+
+text = lambda d, **more: {"type": "string", "description": d, **more}
+TOOLS = [
+    tool("plan", "Shows the person which engineering fields the problem needs and what you will do. Use it once, before the first run of a new problem. It does not wait for a reply.",
+         disciplines={"type": "array", "items": {"type": "string"}, "description": "Only the fields this problem really needs, such as Process or Structural"}, steps={"type": "array", "items": {"type": "string"}, "description": "2 to 6 short steps in plain words"}),
+    tool("ask", "Asks the person for missing information, or for a decision. Ends your turn. They answer in a small form.",
+         message=text("One or two plain sentences saying why you need this"),
+         questions={"type": "array", "items": {"type": "object", "properties": {"question": text("Short question"), "unit": text("Unit for a number"), "suggestion": text("A sensible value they can accept"), "options": {"type": "array", "items": {"type": "string"}, "description": "2 to 4 choices, when it is a choice"}}, "required": ["question"]}, "description": "1 to 5 questions, the most important first"}),
+    tool("run", "Runs a Python script for a study: exploring, comparing or checking something. Results show in the chat. It does not change the design.",
+         title=text("What this run works out, in under 8 plain words"), code=text("Python using the uei module")),
+    tool("design", "Creates or changes the design in the workspace. Runs a Python script that defines the whole design from its uei.input values. For a small change, send edits and leave out code.",
+         title=text("Name of the design, in under 8 plain words"), change=text("What is new in this version, in one short sentence"), code=text("The complete script", optional=True),
+         edits={"type": "array", "optional": True, "description": "Changes to the current script", "items": {"type": "object", "properties": {"old": text("Exact text in the current script, found only once"), "new": text("Text to put there")}, "required": ["old", "new"]}},
+         values={"type": "object", "optional": True, "description": "New values for inputs, by key, when only values change"}),
+]
+DWSIM_TOOL = tool("dwsim", "Operates DWSIM, a chemical process simulator. Carries out a list of commands in order and returns what DWSIM said to each.",
+                  title=text("What this does, in under 8 plain words"), steps={"type": "array", "items": {"type": "object", "properties": {"command": {"type": "string"}, "arguments": text("The command's arguments, as a JSON object")}, "required": ["command", "arguments"]}})
+
+
+def instructions():
+    names = [s["name"] for s in SOFTWARE]
+    text = re.sub(r"<<(\w+)\n(.*?)\n>>\n", lambda m: m[2] + "\n" if m[1] in names else "", PROMPT, flags=re.S)
+    tools = dwsim_tools()
+    if tools:
+        text += "\n\nTHE dwsim TOOL\nDWSIM is connected. Use it for process plants: streams, heaters, pumps, compressors, exchangers, separators, columns, reactors and recycles. Do the whole flowsheet in one or two calls.\nThe order is: new_flowsheet (no arguments), thermo_add_compounds, thermo_set_property_package, any reactions, stream_add_material, unitop_add, unitop_connect, unitop_set, flowsheet_check, solve_run, then stream_get_results and unitop_get_results. Leave out flowsheet_id, which is filled in for you. Then check the balances with the run tool. Commands:\n"
+        for t in tools:
+            schema = t.get("inputSchema") or {}
+            fields = "; ".join(f"{n}{'' if n in schema.get('required', []) else '?'}: {(p.get('type') or '')} {p.get('description', '')[:170]}" for n, p in (schema.get("properties") or {}).items() if n != "flowsheet_id")
+            text += f"- {t['name'][6:]}: {t.get('description', '')[:420]} Arguments: {fields or 'none'}\n"
+    return text, TOOLS + ([DWSIM_TOOL] if tools else [])
+
+
+def ask_model(chat, messages, tools):
+    """One reply from the model, collected as it arrives. Waits politely when the free limit is reached."""
+    body = json.dumps({"model": MODEL, "messages": messages, "tools": tools, "stream": True}).encode()
+    headers = {"Content-Type": "application/json", "User-Agent": "UEI/0.6"} | ({"Authorization": f"Bearer {KEY}"} if KEY else {})
+    for attempt in range(5):
+        text, parts = "", {}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{MODEL_URL}/chat/completions", body, headers), timeout=600) as reply:
+                for raw in reply:
+                    if chat["stop"]:
+                        raise Stopped
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:") or line == "data: [DONE]":
+                        continue
+                    chunk = json.loads(line[5:])
+                    if chunk.get("error"):
+                        raise RuntimeError(str(chunk["error"])[:400])
+                    delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
+                    text += delta.get("content") or ""
+                    chat["live"] = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
+                    for n, c in enumerate(delta.get("tool_calls") or []):
+                        function = c.get("function") or {}
+                        chat["status"] = {"plan": "Planning", "ask": "Preparing a question", "design": "Writing the design", "dwsim": "Preparing DWSIM"}.get(function.get("name") or "", chat["status"])
+                        at = c.get("index", n)
+                        if at in parts and c.get("id") and parts[at]["id"] and c["id"] != parts[at]["id"]:
+                            at = max(parts) + 1  # Some services give every call the same index.
+                        part = parts.setdefault(at, {"id": "", "name": "", "arguments": "", "extra": {}})
+                        part["id"] = c.get("id") or part["id"]
+                        part["name"] += function.get("name") or ""
+                        part["arguments"] += function.get("arguments") or ""
+                        if c.get("extra_content"):  # Google's models need this back unchanged.
+                            part["extra"] = {"extra_content": c["extra_content"]}
+            return chat["live"], [{**p, "id": p["id"] or secrets.token_hex(6)} for p in parts.values()]
+        except urllib.error.HTTPError as error:
+            said = error.read(1500).decode("utf-8", "replace")
+            print(f"The model service answered {error.code}: {said[:700]}", file=sys.stderr)
+            if error.code not in (429, 500, 502, 503, 529) or attempt == 4:
+                raise Trouble({400: "The AI model did not accept the request. Please start a new problem.", 401: "The AI key was not accepted.", 403: "The AI key was not accepted.", 404: f"The AI model {MODEL} was not found.", 429: "The AI has reached its free limit. Please try again later."}.get(error.code, "The AI model is not answering. Please try again.")) from None
+            wait = re.search(r'retryDelay"?:\s*"?(\d+)', said)
+            pause = min(65, int(error.headers.get("Retry-After") or (wait[1] if wait else 0) or 12 * (attempt + 1)) + 1)
+            chat["status"] = "Waiting for the AI's free limit" if error.code == 429 else "Waiting for the AI"
+            for _ in range(pause * 4):
+                if chat["stop"]:
+                    raise Stopped from None
+                time.sleep(0.25)
+            chat["status"] = "Working on it"
+        except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError, ValueError) as error:
+            print(f"The model call failed: {error!r}", file=sys.stderr)
+            raise Trouble("UEI could not reach its AI model. Please try again.") from None
+
+
+def current(chat):
+    return chat["designs"][chat["at_design"]] if chat["designs"] else None
+
+
+def story(chat):
+    """The conversation so far, in the form the model expects. Old runs are kept as short records."""
+    out, recent = [], chat["turns"][-8:]
+    for n, old in enumerate(recent, 1):
+        out.append({"role": "user", "content": old["ask"]})
+        record = "\n\n".join(f'{r["title"]}\n{r["summary"][:4000 if n == len(recent) else 1200]}' for r in old["runs"][-3:])
+        out.append({"role": "assistant", "content": (old["answer"] or "(No answer was finished.)") + (f"\n\n[Record of my runs, for reference only]\n{record}" if record else "")})
+    return out
+
+
+def design_note(chat):
+    d = current(chat)
+    if not d:
+        return ""
+    return f'\n\n[The design in the workspace now: "{d["title"]}", version {chat["at_design"] + 1}. Values the person changed: {json.dumps(d["values"]) if d["values"] else "none"}. Its results: {d["summary"][:3500]}\nIts script:\n{d["code"][:40000]}\n]'
+
+
+def make_design(chat, title, change, code, values, who):
+    """Run a design script. It only becomes the design if it runs."""
+    done = run_code(code, lambda: chat["stop"], values)
+    if done["ok"]:
+        used = {i["key"]: i["value"] for i in done["inputs"] if str(i["value"]) != str(i["first"])}
+        del chat["designs"][chat["at_design"] + 1:]
+        if change == "Opened again":
+            chat["designs"].clear()
+        chat["designs"].append({"title": title, "change": change, "code": code, "values": used, "summary": done["summary"]})
+        chat["at_design"] = len(chat["designs"]) - 1
+        chat["events"].append({"kind": "design", "title": title, "change": change, "by": who, "version": len(chat["designs"]), "code": code, **{k: done[k] for k in ("show", "files", "used", "inputs")}})
+    return done
+
+
+def carry_out(chat, name, given, tools, say):
+    """Do what the model asked for. Returns what it is told, and whether its turn is over."""
+    if name == "plan":
+        fields, steps = ([str(v)[:160] for v in given[k]][:8] for k in ("disciplines", "steps"))
+        say(kind="plan", disciplines=fields, steps=steps)
+        chat["disciplines"] = fields
+        return "The person sees the plan. Carry on now.", False
+    if name == "ask":
+        questions = [{"question": str(q["question"])[:300], "unit": str(q.get("unit") or "")[:20], "suggestion": str(q.get("suggestion") or "")[:120], "options": [str(o)[:120] for o in q.get("options") or []][:6]} for q in given["questions"]][:6]
+        if not questions:
+            raise ValueError("ask needs at least one question")
+        say(kind="ask", message=str(given["message"])[:800], questions=questions)
+        chat["turns"][-1]["answer"] = f'{given["message"]}\n' + "\n".join(f'- {q["question"]}' + (f' (suggested: {q["suggestion"]} {q["unit"]})' if q["suggestion"] else "") + (f' Options: {"; ".join(q["options"])}' if q["options"] else "") for q in questions)
+        return "", True
+    title = str(given.get("title") or "Simulation")[:120]
+    if name == "run":
+        code = given["code"]
+        if not isinstance(code, str) or len(code) > 200_000:
+            raise ValueError("code must be a Python script")
+        say(kind="run", title=title, code=code)
+        chat["status"] = "Running the simulation"
+        done = run_code(code, lambda: chat["stop"])
+    elif name == "design":
+        now, code = current(chat), given.get("code")
+        values = {**(now["values"] if now else {}), **(given.get("values") or {})}
+        if not code:
+            if not now:
+                raise ValueError("there is no design yet, so code is required")
+            code = now["code"]
+            for e in given.get("edits") or []:
+                if code.count(e["old"]) != 1:
+                    raise ValueError(f'the text to replace was found {code.count(e["old"])} times, not once: {e["old"][:120]!r}. Send the complete code instead')
+                code = code.replace(e["old"], e["new"])
+        say(kind="run", title=title, code=code)
+        chat["status"] = "Calculating the design"
+        done = make_design(chat, title, str(given.get("change") or "")[:200], code, values, "UEI")
+        if done["ok"] and not done["inputs"]:
+            done["summary"] += "\nWarning: this design has no uei.input, so the person cannot change anything. Add inputs."
+        if done["ok"] and not any(i["kind"] in ("sheet", "mesh") for i in done["show"]):
+            done["summary"] += "\nWarning: this design has no drawing and no 3D model. Add one."
+    elif name == "dwsim" and len(tools) > len(TOOLS):
+        steps = json.loads(given["steps"]) if isinstance(given["steps"], str) else given["steps"]
+        say(kind="run", title=title, code=json.dumps(steps, indent=1, ensure_ascii=False))
+        chat["status"] = "Operating DWSIM"
+        done = {"show": [], "files": [], **dwsim_run(chat, steps), "used": [{"name": "DWSIM", "version": ""}]}
+    else:
+        raise ValueError(f"there is no tool called {name}")
+    # A finished design is shown in the workspace, so the chat only needs its outcome.
+    shown = [i for i in done["show"] if i["kind"] == "check"] if name == "design" and done["ok"] else done["show"]
+    say(kind="done", ok=done["ok"], show=shown, files=[] if name == "design" and done["ok"] else done["files"], used=done["used"], steps=done.get("steps"), image=done.get("image"), design=name == "design", error="" if done["ok"] else done["summary"][:900])
+    chat["turns"][-1]["runs"].append({"title": title, "summary": done["summary"]})
+    chat["status"] = "Reading the results" if done["ok"] else "Finding out what went wrong"
+    return done["summary"], False
+
+
+def solve(chat, words):
+    """Answer one message: plan, ask or design, read what the programs say, and repeat until there is an answer."""
+    say = lambda **event: chat["events"].append(event)
+    try:
+        prompt, tools = instructions()
+        messages = [{"role": "system", "content": prompt}, *story(chat), {"role": "user", "content": words + design_note(chat)}]
+        turn = {"ask": words, "runs": [], "answer": ""}
+        chat["turns"].append(turn)
+        for _ in range(16):
+            chat["live"] = ""
+            reply, calls = ask_model(chat, messages, tools)
+            loose = None if calls else re.search(r"```(?:python|py)?\s*\n(.*?\buei\..*?)```", reply, re.S)
+            if loose:  # Some small models write the code in their answer instead of calling the tool.
+                calls = [{"id": secrets.token_hex(6), "name": "design" if "uei.input" in loose[1] else "run", "arguments": json.dumps({"title": "Simulation", "change": "First version", "code": loose[1]}), "extra": {}}]
+                reply = reply.replace(loose[0], "").strip()
+            chat["live"] = ""
+            if not calls:
+                if not reply:
+                    raise Trouble("The AI gave an empty answer. Please try again.")
+                turn["answer"] = reply
+                say(kind="answer", text=reply)
+                return
+            if reply:
+                say(kind="say", text=reply)
+            messages.append({"role": "assistant", "content": reply or None, "tool_calls": [{**c["extra"], "id": c["id"], "type": "function", "function": {"name": c["name"], "arguments": c["arguments"]}} for c in calls]})
+            for c in calls:
+                if chat["stop"]:
+                    raise Stopped
+                try:
+                    told, over = carry_out(chat, c["name"], json.loads(c["arguments"] or "{}"), tools, say)
+                except (ValueError, KeyError, TypeError, AttributeError) as error:
+                    told, over = f"That call was not valid ({type(error).__name__}: {error}). Check the tool's arguments.", False
+                if over:
+                    return
+                messages.append({"role": "tool", "tool_call_id": c["id"], "content": told})
+        raise Trouble("UEI stopped after 16 rounds without finishing. Try giving more detail, or ask it to carry on.")
+    except Stopped:
+        say(kind="note", text="Stopped.", bad=False)
+    except Trouble as trouble:
+        say(kind="note", text=str(trouble), bad=True)
+    except Exception as error:  # Whatever went wrong, the visitor must be told.
+        print(f"A problem could not be finished: {error!r}", file=sys.stderr)
+        say(kind="note", text="Something went wrong. Please try again.", bad=True)
+    finally:
+        chat["live"], chat["busy"], chat["at"] = "", False, time.time()
+
+
+def change(chat, values, title=None):
+    """The person changed a value, so work the design out again. No AI is involved."""
+    d = current(chat)
+    try:
+        names = ", ".join(values) if values else ""
+        done = make_design(chat, d["title"], title or f"Changed {names.replace('_', ' ')}"[:200], d["code"], {**d["values"], **values}, "you")
+        if not done["ok"]:
+            reason = re.sub(r"^The run failed: (\w+Error: )?", "", done["summary"].split("\n")[0])
+            reason = re.sub(r" \(line \d+: .*\)$", "", reason)
+            chat["events"].append({"kind": "refused", "text": f"That change does not work: {reason[:600]}"})
+    except Stopped:
+        chat["events"].append({"kind": "refused", "text": "Stopped."})
+    except Exception as error:
+        print(f"A change could not be made: {error!r}", file=sys.stderr)
+        chat["events"].append({"kind": "refused", "text": "The change could not be made. Please try again."})
+    finally:
+        chat["busy"], chat["at"] = False, time.time()
+
+
+# ---------- Saved designs ----------
+
+def pack(chat):
+    """A saved project that the visitor keeps. The signature shows that UEI wrote the scripts in it."""
+    body = json.dumps({"turns": [{"ask": t["ask"], "answer": t["answer"], "runs": [{"title": r["title"], "summary": r["summary"][:1500]} for r in t["runs"][-2:]]} for t in chat["turns"][-12:]], "design": current(chat), "disciplines": chat.get("disciplines", [])}, ensure_ascii=False)
+    return {"uei": 1, "body": body, "seal": hmac.new(SECRET, body.encode(), hashlib.sha256).hexdigest()}
+
+
+def unpack(saved):
+    body = saved.get("body") if isinstance(saved, dict) else None
+    if not isinstance(body, str) or not hmac.compare_digest(hmac.new(SECRET, body.encode(), hashlib.sha256).hexdigest(), str(saved.get("seal"))):
+        raise Refused(400, "This project was not saved by this copy of UEI, so it cannot be opened here.")
+    return json.loads(body)
+
+
+# ---------- The web server ----------
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    timeout = 60
+
+    def log_message(self, *_):
+        pass
+
+    def reply(self, status, body, kind="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode()
+        self.send_response(status)
+        for name, value in {"Content-Type": kind, "Content-Length": len(data), "Cache-Control": "no-store" if kind == "application/json" else "no-cache", "Content-Security-Policy": POLICY, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer"}.items():
+            self.send_header(name, str(value))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def visitor(self):
+        # Hosts and tunnels put the visitor's address here. The last entry is the one they added themselves.
+        return self.headers.get("CF-Connecting-IP") or (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[-1].strip()
+
+    def body(self, limit):
+        size = int(self.headers.get("Content-Length") or 0)
+        if not 0 < size <= limit:
+            self.close_connection = True
+            raise Refused(413, "That is too long. Try a shorter description.")
+        try:
+            given = json.loads(self.rfile.read(size))
+            if isinstance(given, dict):
+                return given
+        except ValueError:
+            pass
+        raise Refused(400, "The request was not understood.")
+
+    def begin(self, given, used, most, work):
+        """Claim a chat for one piece of work, within the limits, and start it."""
+        now, who, name, old = time.time(), self.visitor(), given.get("chat"), []
+        with lock:
+            used[:] = [a for a in used if now - a[0] < 86400]
+            for key in [k for k, c in chats.items() if not c["busy"] and now - c["at"] > 7200]:
+                old.append(chats.pop(key))
+            if name and (not isinstance(name, str) or name not in chats):
+                raise Refused(404, "This chat has expired.")
+            if name and chats[name]["busy"]:
+                raise Refused(409, "UEI is still working on the last step.")
+            if used is asked and len(asked) >= DAILY:
+                raise Refused(429, "UEI has reached its limit for today. Please come back tomorrow.")
+            if sum(a[1] == who and now - a[0] < 3600 for a in used) >= most:
+                raise Refused(429, "You have reached the limit for this hour. Please try again later.")
+            if sum(c["busy"] for c in chats.values()) >= 6:
+                raise Refused(503, "UEI is busy with other people's designs. Please try again in a minute.")
+            chat = chats[name] if name else {"turns": [], "designs": [], "at_design": 0}
+            target, arguments = work(chat)
+            if not name:
+                name = secrets.token_urlsafe(18)
+                chats[name] = chat
+            used.append((now, who))
+            chat.update(events=[], live="", status="Reading the problem" if used is asked else "Working it out again", busy=True, stop=False, at=now)
+        threading.Thread(target=target, args=(chat, *arguments), daemon=True).start()
+        for chat in old:
+            threading.Thread(target=dwsim_close, args=(chat,), daemon=True).start()
+        self.reply(200, {"chat": name})
+
+    def start(self):
+        given = self.body(60_000)
+        words = given.get("text")
+        if not isinstance(words, str) or not words.strip():
+            raise Refused(400, "Type a problem first.")
+        self.begin(given, asked, HOURLY, lambda chat: (solve, (words.strip(),)))
+
+    def edit(self):
+        given = self.body(20_000)
+        values, version = given.get("values"), given.get("version")
+
+        def work(chat):
+            if not chat["designs"]:
+                raise Refused(400, "There is no design to change yet.")
+            if not isinstance(values, dict) or len(values) > 60 or not all(isinstance(v, (int, float, str)) and not isinstance(v, bool) and len(str(v)) < 200 for v in values.values()):
+                raise Refused(400, "The change was not understood.")
+            if isinstance(version, int) and 1 <= version <= len(chat["designs"]):
+                chat["at_design"] = version - 1
+            return change, (values,)
+        self.begin(given, edited, EDITS, work)
+
+    def back(self):
+        """Go to another version of the design. Nothing needs to be worked out again."""
+        given = self.body(2_000)
+        chat, version = chats.get(str(given.get("chat"))), given.get("version")
+        if not chat:
+            raise Refused(404, "This chat has expired.")
+        if chat["busy"] or not isinstance(version, int) or not 1 <= version <= len(chat["designs"]):
+            raise Refused(409, "UEI is still working on the last step.")
+        chat["at_design"] = version - 1
+        self.reply(200, {})
+
+    def reopen(self):
+        kept = unpack(self.body(900_000).get("saved"))
+
+        def work(chat):
+            chat["turns"], chat["disciplines"] = kept["turns"], kept["disciplines"]
+            chat["designs"] = [kept["design"]] if kept["design"] else []
+            if not chat["designs"]:
+                return (lambda c: c.update(busy=False)), ()
+            chat["at_design"] = 0
+            return change, ({}, "Opened again")
+        self.begin({}, edited, EDITS, work)
+
+    def answer(self):
+        path, _, query = self.path.partition("?")
+        asked_for = dict(p.partition("=")[::2] for p in query.split("&"))
+        try:
+            if path in ("/api/chat", "/api/stop") and (self.command != "POST" or path == "/api/stop"):
+                chat = chats.get(asked_for.get("id", ""))
+                if not chat:
+                    raise Refused(404, "This chat has expired. Start a new problem.")
+                if path == "/api/stop":
+                    chat["stop"] = True
+                    self.reply(200, {})
+                else:
+                    busy, start = chat["busy"], int(asked_for.get("from") or 0) if (asked_for.get("from") or "0").isdigit() else 0
+                    self.reply(200, {"events": chat["events"][start:], "live": chat["live"], "status": chat["status"], "busy": busy})
+            elif self.command == "POST" and path in ("/api/chat", "/api/edit", "/api/back", "/api/open"):
+                {"/api/chat": self.start, "/api/edit": self.edit, "/api/back": self.back, "/api/open": self.reopen}[path]()
+            elif path == "/api/save":
+                chat = chats.get(asked_for.get("id", ""))
+                if not chat or not chat["turns"]:
+                    raise Refused(404, "This chat has expired.")
+                self.reply(200, pack(chat))
+            elif self.command == "POST":
+                raise Refused(404, "Not found")
+            elif path == "/api/about":
+                self.reply(200, {"model": MODEL.split("/")[-1].removesuffix(":free"), "software": software(), "ready": bool(KEY) or "googleapis" not in MODEL_URL})
+            else:
+                file = FILES.get("/index.html" if path == "/" else path)
+                if not file:
+                    raise Refused(404, "Not found")
+                self.reply(200, file.read_bytes(), KINDS[file.suffix])
+        except Refused as refused:
+            self.reply(refused.status, {"error": str(refused)})
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    do_GET = do_POST = do_HEAD = answer
+
+
+if __name__ == "__main__":
+    if os.geteuid() != 0 or not sys.platform.startswith("linux"):
+        sys.exit("UEI must run inside its container, which keeps the AI's work away from your files. See README.md.")
+    os.chmod(tempfile.gettempdir(), 0o1777)
+    known = HERE / "software.json"  # Written once while the container is built.
+    if "--find" in sys.argv:
+        known.write_text(json.dumps(find_software()))
+        sys.exit(print(known.read_text()))
+    SOFTWARE[:] = json.loads(known.read_text()) if known.exists() else find_software()
+    start_dwsim()
+    print("Connected:", ", ".join(f"{s['name']} {s['version']}".strip() for s in software()), f"\nAI model: {MODEL}\nReady on port {PORT}", flush=True)
+    for slot in free_slots:
+        keeper(slot)
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

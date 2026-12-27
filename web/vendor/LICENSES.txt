@@ -1,0 +1,4 @@
+three.js: MIT License, copyright 2010-2026 three.js authors. See LICENSE-three.txt.
+jsPDF: MIT License, copyright 2010-2025 James Hall and contributors.
+Geist typeface: SIL Open Font License 1.1, copyright 2024 The Geist Project Authors.
+DejaVu Sans (report.ttf, report-bold.ttf, cut down to the letters used): free licence based on Bitstream Vera, copyright 2003 Bitstream, Inc.

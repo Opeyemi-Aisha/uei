@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UEI</title>
+<meta name="description" content="Describe an engineering problem. UEI designs it with real engineering software, and you can change the design and download the drawings.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preload" href="vendor/geist.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body data-view="chat">
+<canvas id="field" aria-hidden="true"></canvas>
+<header id="top"><b>UEI</b>
+  <div id="switch" role="group" aria-label="What to show"><button type="button" value="chat" aria-pressed="true">Chat</button><button type="button" value="work" aria-pressed="false">Design</button></div>
+  <button id="new" type="button">New problem</button></header>
+<main>
+  <section id="chat">
+    <div id="hello"><h1>What are we engineering?</h1>
+      <p>Describe it in your own words. UEI works out what it needs, designs it with real engineering software, and gives you a design you can change.</p></div>
+    <div id="talk"></div>
+    <div id="dock">
+      <form id="form"><textarea id="ask" rows="1" aria-label="Your engineering problem"></textarea><button id="send" disabled>Design it</button></form>
+      <p id="foot" role="status"></p>
+    </div>
+    <div id="recent" hidden></div>
+    <ul id="software" aria-label="Connected engineering software"></ul>
+  </section>
+  <section id="work" aria-label="The design"></section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>

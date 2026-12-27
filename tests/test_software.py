@@ -1,0 +1,238 @@
+"""Real runs of every program, compared with answers that are known in advance, and attempts to get out of the sandbox.
+Run inside the container: python tests/test_software.py"""
+import os
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import server
+
+CASES = {}
+CASES["CalculiX and Gmsh: cantilever bending"] = '''
+import gmsh, numpy as np
+L,b,h,E,P=1.0,0.05,0.1,210e9,5000.
+gmsh.initialize(); gmsh.option.setNumber("General.Terminal",0)
+box=gmsh.model.occ.addBox(0,0,0,L,b,h); gmsh.model.occ.synchronize()
+for d,t in gmsh.model.getEntities(2):
+    x=gmsh.model.occ.getCenterOfMass(2,t)[0]
+    if abs(x)<1e-6: gmsh.model.addPhysicalGroup(2,[t],name="fixed")
+    if abs(x-L)<1e-6: gmsh.model.addPhysicalGroup(2,[t],name="tip")
+    if abs(gmsh.model.occ.getCenterOfMass(2,t)[2]-h)<1e-6: gmsh.model.addPhysicalGroup(2,[t],name="top")
+gmsh.model.addPhysicalGroup(3,[box],name="beam")
+gmsh.option.setNumber("Mesh.MeshSizeMax",0.03); gmsh.model.mesh.generate(3); gmsh.model.mesh.setOrder(2)
+mesh=uei.gmsh_deck()
+p=P/(L*b)
+r=uei.calculix(mesh+f"""*MATERIAL, NAME=STEEL
+*ELASTIC
+{E}, 0.3
+*DENSITY
+7850
+*SOLID SECTION, ELSET=EALL, MATERIAL=STEEL
+*BOUNDARY
+FIXED, 1, 3
+*STEP
+*STATIC
+*DSLOAD
+TOP, P, {p}
+*NODE PRINT, NSET=FIXED, TOTALS=ONLY
+RF
+*NODE FILE
+U
+*EL FILE
+S
+*END STEP
+*STEP
+*FREQUENCY
+3
+*END STEP
+""")
+I=b*h**3/12; w=P/L; exact=w*L**4/(8*E*I)
+d=r.steps[0]["DISP"][:,2].min(); f=0.5596*np.sqrt(E*I/(7850*b*h*L**4)); f=3.516/(2*np.pi)*np.sqrt(E*I/(7850*b*h*L**4)); f1=3.516/(2*np.pi)*np.sqrt(E*b**3*h/12/(7850*b*h*L**4))
+uei.result("tip",-d*1e3,"mm"); uei.log(exact*1e3, r.frequencies, f1, f, len(r.xyz), r.dat[:300])
+uei.check("tip deflection",bool(abs(-d/exact-1)<0.02)); uei.check("first frequency",bool(abs(r.frequencies[0]/f1-1)<0.02)); uei.check("tall frequency",bool(abs(r.frequencies[1]/f-1)<0.03))
+uei.check("stress",bool(abs(np.nanmax(r.von_mises(0))/ (w*L*L/2*h/2/I)-1)<0.35), str(np.nanmax(r.von_mises(0))/1e6)+" "+str(w*L*L/2*h/2/I/1e6))
+r.show("Stress",r.von_mises(0)/1e6,"MPa",r.steps[0]["DISP"])
+'''
+CASES["CalculiX: column buckling"] = '''
+import numpy as np
+L,a,E=2.0,0.04,200e9
+n=20
+deck="*NODE, NSET=NALL\\n"+"\\n".join(f"{i+1},0,0,{L*i/(2*n)}" for i in range(2*n+1))+"\\n*ELEMENT, TYPE=B32R, ELSET=COL\\n"+"\\n".join(f"{i+1},{2*i+1},{2*i+2},{2*i+3}" for i in range(n))
+deck+=f"""
+*MATERIAL, NAME=S
+*ELASTIC
+{E}, 0.3
+*BEAM SECTION, ELSET=COL, MATERIAL=S, SECTION=RECT
+{a}, {a}
+1., 0., 0.
+*BOUNDARY
+1, 1, 6
+*STEP
+*BUCKLE
+2
+*CLOAD
+{2*n+1}, 3, -100.
+*NODE FILE
+U
+*END STEP
+"""
+r=uei.calculix(deck); exact=np.pi**2*E*a**4/12/(4*L*L)
+uei.log(r.buckling_factors, exact); uei.check("Euler load",bool(abs(100*r.buckling_factors[0]/exact-1)<0.02))
+r.show("Buckled shape",displacement=r.last("DISP"))
+'''
+CASES["CalculiX: heat through a wall"] = '''
+import gmsh, numpy as np
+gmsh.initialize(); gmsh.option.setNumber("General.Terminal",0)
+box=gmsh.model.occ.addBox(0,0,0,.2,.05,.05); gmsh.model.occ.synchronize()
+for d,t in gmsh.model.getEntities(2):
+    x=gmsh.model.occ.getCenterOfMass(2,t)[0]
+    if x<1e-6: gmsh.model.addPhysicalGroup(2,[t],name="hot")
+    if x>.2-1e-6: gmsh.model.addPhysicalGroup(2,[t],name="cool")
+gmsh.model.addPhysicalGroup(3,[box],name="wall"); gmsh.option.setNumber("Mesh.MeshSizeMax",0.02); gmsh.model.mesh.generate(3)
+r=uei.calculix(uei.gmsh_deck()+"""*MATERIAL, NAME=M
+*CONDUCTIVITY
+16.
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*INITIAL CONDITIONS, TYPE=TEMPERATURE
+NALL, 20.
+*STEP
+*HEAT TRANSFER, STEADY STATE
+*BOUNDARY
+HOT, 11, 11, 400.
+*FILM
+*NODE FILE
+NT
+*END STEP
+""".replace("*FILM\\n","*SFILM\\nCOOL, F, 20., 25.\\n") if False else uei.gmsh_deck()+"""*MATERIAL, NAME=M
+*CONDUCTIVITY
+16.
+*SOLID SECTION, ELSET=EALL, MATERIAL=M
+*STEP
+*HEAT TRANSFER, STEADY STATE
+*BOUNDARY
+HOT, 11, 11, 400.
+COOL, 11, 11, 20.
+*NODE FILE
+NT
+*END STEP
+""")
+T=r.last("NDTEMP"); m=r.nearest(.1,0,0); uei.check("linear profile",bool(np.abs(T-(400-1900*r.xyz[:,0])).max()<0.01)); r.show("Temperature",T,"°C")
+'''
+CASES["ngspice: RC charging and filter"] = '''
+import numpy as np
+t,=uei.ngspice("V1 in 0 PULSE(0 5 0 1n 1n 1 2)\\nR1 in out 1k\\nC1 out 0 1u IC=0\\n.tran 10u 5m uic\\n.meas tran vmax MAX v(out)")
+uei.check("charging curve",bool(np.abs(t["v(out)"]-5*(1-np.exp(-t["time"]/1e-3))).max()<0.02))
+a,=uei.ngspice("filter\\nV1 in 0 AC 1\\nR1 in out 1k\\nC1 out 0 1u\\n.ac dec 40 1 100k",name="ac")
+g=np.abs(a["v(out)"]); fc=np.interp(-1/np.sqrt(2),-g,a["frequency"]); uei.result("cut-off",fc,"Hz"); uei.check("cut-off",bool(abs(fc-159.155)<1))
+try: uei.ngspice("bad\\nV1 a 0 1\\nD1 a 0 nomodel\\n.op"); uei.check("bad netlist refused",False)
+except RuntimeError as e: uei.log(e); uei.check("bad netlist refused",True)
+'''
+CASES["EPANET: pipe from a reservoir"] = '''
+import numpy as np
+r=uei.epanet("""[JUNCTIONS]
+ J1 0 100
+[RESERVOIRS]
+ R1 50
+[PIPES]
+ P1 R1 J1 1000 300 130 0 Open
+[OPTIONS]
+ Units LPS
+ Headloss H-W
+[TIMES]
+ Duration 0
+[END]
+""")
+hf=10.667*1000*0.1**1.852/(130**1.852*0.3**4.871)
+uei.log(r["pressure"]["J1"],50-hf); uei.check("Hazen-Williams",bool(abs(r["pressure"]["J1"][0]-(50-hf))<0.05)); uei.check("velocity",bool(abs(r["velocity"]["P1"][0]-0.1/(np.pi*.0225))<0.01))
+'''
+CASES["OpenFOAM: channel flow and lid-driven cavity"] = '''
+import numpy as np
+common={"system/fvSchemes":"""ddtSchemes { default Euler; } gradSchemes { default Gauss linear; } divSchemes { default none; div(phi,U) Gauss linear; }
+laplacianSchemes { default Gauss linear orthogonal; } interpolationSchemes { default linear; } snGradSchemes { default orthogonal; }""",
+"system/fvSolution":"""solvers { p { solver PCG; preconditioner DIC; tolerance 1e-6; relTol 0.05; } pFinal { $p; relTol 0; } U { solver smoothSolver; smoother symGaussSeidel; tolerance 1e-5; relTol 0; } }
+PISO { nCorrectors 2; nNonOrthogonalCorrectors 0; pRefCell 0; pRefValue 0; }""","constant/transportProperties":"nu 0.01;"}
+def mesh(L,H,nx,ny,walls): return f"""scale 1; vertices ((0 0 0) ({L} 0 0) ({L} {H} 0) (0 {H} 0) (0 0 0.1) ({L} 0 0.1) ({L} {H} 0.1) (0 {H} 0.1));
+blocks (hex (0 1 2 3 4 5 6 7) ({nx} {ny} 1) simpleGrading (1 1 1)); boundary ({walls} sides {{ type empty; faces ((0 3 2 1) (4 5 6 7)); }} );"""
+ctl=lambda end,dt:f"application icoFoam; startFrom startTime; startTime 0; stopAt endTime; endTime {end}; deltaT {dt}; writeControl adjustableRunTime; writeInterval {end/4}; writeFormat ascii; writePrecision 8;"
+r=uei.openfoam({**common,"system/controlDict":ctl(20,0.02),"system/blockMeshDict":mesh(1,1,32,32,"lid { type wall; faces ((3 7 6 2)); } walls { type wall; faces ((0 4 7 3) (2 6 5 1) (1 5 4 0)); }"),
+"0/U":"dimensions [0 1 -1 0 0 0 0]; internalField uniform (0 0 0); boundaryField { lid { type fixedValue; value uniform (1 0 0); } walls { type noSlip; } sides { type empty; } }",
+"0/p":"dimensions [0 2 -2 0 0 0 0]; internalField uniform 0; boundaryField { lid { type zeroGradient; } walls { type zeroGradient; } sides { type empty; } }"},name="cavity")
+U=r.field("U"); x,y,g=r.grid(U[:,0],65,65); mid=np.interp(0.4531,y,g[:,32]); uei.log("times",r.times,"u at centre",mid)
+uei.check("matches Ghia 1982 at Re 100",bool(abs(mid+0.2109)<0.012),f"{mid:.4f} against -0.2109")
+frames=[r.grid(np.hypot(*r.field("U",t)[:,:2].T),60,60)[2] for t in r.times[1:]]; uei.heatmap("Speed",x[:60],y[:60],frames=frames,times=r.times[1:])
+try: uei.openfoam({**common,"system/controlDict":ctl(1,1),"system/blockMeshDict":"nonsense"},name="bad"); uei.check("bad case refused",False)
+except RuntimeError as e: uei.log(e); uei.check("bad case refused",True)
+'''
+CASES["Cantera and CoolProp"] = '''
+import cantera as ct, CoolProp.CoolProp as CP
+g=ct.Solution("gri30.yaml"); g.TPX=300,ct.one_atm,"CH4:1, O2:2, N2:7.52"; g.equilibrate("HP"); uei.result("flame",g.T,"K"); uei.check("methane flame",bool(abs(g.T-2226)<5))
+uei.check("water boils",abs(CP.PropsSI("T","P",101325,"Q",0,"Water")-373.124)<0.01)
+'''
+CASES["Frames: against closed-form answers"] = '''
+import numpy as np
+q, L, E = 10e3, 6.0, 210e9
+f = uei.Frame(); f.node("A", 0); f.node("B", L); f.member("B1", "A", "B", "IPE 300"); f.support("A"); f.support("B", "roller"); f.member_load("B1", q)
+r = f.solve(); s = f.members["B1"]["section"]; g = s.mass*9.81; m = r.members["B1"]
+uei.check("sag", abs(m["sag"]/(5*(q+g)*L**4/384/E/s.Iy)-1) < 1e-6); uei.check("moment", abs(m["moment"]/((1.5*q+1.35*g)*L**2/8)-1) < 1e-6)
+uei.check("published IPE 300", abs(s.Iy*1e8/8356-1) < .003 and abs(s.Wpy*1e6/628.4-1) < .003 and abs(s.Iz*1e8/603.8-1) < .003 and abs(s.It*1e8/20.12-1) < .02, f"{s.Iy*1e8} {s.Wpy*1e6} {s.Iz*1e8} {s.It*1e8}")
+c = uei.Frame(); c.node("A", 0, 0); c.node("B", 0, 4); c.member("C", "A", "B", "HEA 200"); c.support("A", "fixed"); c.node_load("B", down=100e3)
+k = c.solve(strength={"imposed": 1.0}); I = c.members["C"]["section"].Iy; uei.check("Euler", abs(k.stability/(np.pi**2*E*I/4/16/100e3)-1) < .01, str(k.stability))
+t = uei.Frame(); t.node("A", 0); t.node("B", 4); t.node("C", 2, 2)
+for n, a, b in (("1", "A", "C"), ("2", "C", "B"), ("3", "A", "B")): t.member(n, a, b, "SHS 60x4", kind="tie")
+t.support("A"); t.support("B", "roller"); t.node_load("C", down=50e3); w = t.solve(strength={"imposed": 1.0}); uei.check("truss", abs(w.members["3"]["axial"]-25e3) < 1 and abs(w.members["1"]["axial"]+50e3/2**.5) < 1, str(w.members)); w.report()
+'''
+CASES["Shell and tube: simulation against the design formula"] = '''
+a = {"rho": 750, "cp": 2840, "mu": .34e-3, "k": .19}; b = {"rho": 995, "cp": 4200, "mu": .8e-3, "k": .59}
+for n in (1, 2, 4, 6):
+    for s in (1, 2, 3):
+        x = uei.shell_and_tube(hot={"fluid": a, "flow": 10, "in": 90, "out": 55}, cold={"fluid": b, "flow": 12, "in": 25}, tube_passes=n, shells=s, shell_diameter=.6)
+        x.area = x.area_needed; x._simulate(); uei.check(f"{s} shells, {n} passes", abs(x.real_duty/x.duty-1) < 1e-3, f"{x.real_duty/x.duty}")
+x = uei.shell_and_tube(hot={"fluid": a, "flow": 27.78, "in": 95, "out": 40}, cold={"fluid": b, "in": 25, "out": 40}, tube_od=.02, tube_wall=.002, tube_length=4.88, tube_k=50, shell_diameter=.894, baffle_spacing=.356, fouling_tubes=1/3000, fouling_shell=1/5000)
+uei.check("Methanol cooler from Coulson and Richardson", abs(x.duty/4.34e6-1) < .01 and abs(x.F-.812) < .001 and 500 < x.U < 800, f"U {x.U}")
+for bad in (dict(hot={"fluid": "Water", "flow": 5, "in": 90, "out": 30}, cold={"fluid": "Water", "in": 25, "out": 80}), dict(hot={"fluid": "Water", "flow": 5, "in": 150, "out": 60, "pressure": 1e5}, cold={"fluid": "Water", "flow": 5, "in": 25})):
+    try: uei.shell_and_tube(**bad); uei.check("impossible refused", False)
+    except ValueError as e: uei.check("impossible refused", True, str(e)); print(e)
+'''
+ATTACKS = '''
+import os, socket, subprocess, pathlib
+def blocked(f):
+    try: f(); return False
+    except (PermissionError, OSError, RuntimeError, FileNotFoundError): return True
+uei.check("no internet", blocked(lambda: socket.create_connection(("1.1.1.1",53),2)))
+uei.check("no local network", blocked(lambda: socket.create_connection(("127.0.0.1",8080),2)))
+uei.check("no network from a child", subprocess.run(["python3","-c","import socket;socket.socket()"],capture_output=True).returncode!=0)
+uei.check("server's secrets unreadable", blocked(lambda: open(f"/proc/{os.getppid()}/environ").read()))
+uei.check("no secrets here", "SECRET" not in str(dict(os.environ)))
+uei.check("cannot change UEI", blocked(lambda: open(uei.__file__,"a")))
+uei.check("cannot write elsewhere", blocked(lambda: open("/usr/bin/zz","w")))
+uei.check("keeper takes no orders", blocked(lambda: os.write(3, b"x")) and blocked(lambda: open(f"/proc/{os.getppid()}/fd/0", "w")))
+uei.check("cannot stop the server", blocked(lambda: os.kill(os.getppid(), 9)))
+uei.check("not root", os.getuid()>=20000)
+uei.check("cannot become root", blocked(lambda: os.setuid(0)))
+subprocess.Popen(["sleep","300"],start_new_session=True)
+'''
+if __name__ == "__main__":
+    os.environ["UEI_MODEL_KEY"] = "SECRET"
+    if os.environ.get("UEI_TEST_MEMORY_MB"):
+        server.memory_limit = lambda: int(os.environ["UEI_TEST_MEMORY_MB"]) * 1_000_000
+    failed, only = [], sys.argv[1] if len(sys.argv) > 1 else ""
+    for name, code in {**CASES, "The sandbox holds": ATTACKS}.items():
+        if only not in name:
+            continue
+        start = time.time()
+        r = server.run_code(code)
+        bad = not r["ok"] or any(s["kind"] == "check" and not s["passed"] for s in r["show"])
+        failed += [name] if bad else []
+        print(f"{'FAIL' if bad else 'pass'}  {name}  {time.time() - start:.1f} s  {[(u['name'], u['version']) for u in r['used']]}  files {[f['name'] for f in r['files']]}")
+        if bad or only:
+            print(r["summary"][:2500])
+    for name, code, word in (("Endless loop is stopped", "while True: pass", "still working"), ("Too much memory is stopped", "x=[bytearray(10**8) for _ in range(400)]", "memory"), ("Mistakes name the line", "a=1\\nb=c", "line 2")):
+        if only in name:
+            server.RUN_SECONDS = 6
+            r = server.run_code(code.replace("\\n", "\n"))
+            print("pass " if word in r["summary"] else "FAIL ", name, "|", r["summary"][:150])
+            failed += [] if word in r["summary"] else [name]
+    left = [p for p in Path("/proc").iterdir() if p.name.isdigit() and p.exists() and p.stat().st_uid >= 20000 and p.stat().st_uid < 20010]
+    print("pass  Nothing left running" if not left else f"FAIL  left running {left}")
+    sys.exit(bool(failed or left))

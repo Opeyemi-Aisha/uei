@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: uei
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/about
+    envVars:
+      - key: UEI_MODEL_KEY
+        sync: false
+      - key: UEI_SECRET
+        generateValue: true
+      - key: UEI_RUN_SECONDS
+        value: "600"
