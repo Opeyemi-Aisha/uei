@@ -1,9 +1,12 @@
-// The design side of the screen: drawings, 3D, results, calculations, the values that can be changed, and downloads.
+// The design side of the screen: drawings, the simulation, results, calculations, the values that can be changed, and downloads.
 import { el } from "./app.js";
 import { assumptions, checks, draw, show, steps, tiles } from "./views.js";
 
-const TABS = [["drawing", "Drawing"], ["model", "3D"], ["results", "Results"], ["steps", "Calculations"]];
-const WHERE = { sheet: "drawing", sketch: "drawing", mesh: "model", plot: "results", heatmap: "results", step: "steps", table: "steps" };
+const TABS = [["drawing", "Design"], ["model", "Simulation"], ["results", "Results"], ["steps", "Calculations"]];
+const WHERE = { sheet: "drawing", sketch: "drawing", mesh: "model", plot: "model", heatmap: "model", step: "steps", table: "steps" };
+
+// The programs that simulate. The others are libraries of material and fluid data, or make shapes.
+const SIMULATES = ["CalculiX", "OpenFOAM", "ngspice", "EPANET", "Cantera", "DWSIM"];
 
 export function workspace(root, { change, back, save, project }) {
   let versions = [], at = -1, tab = "drawing", locked = false, fields = [];
@@ -91,6 +94,15 @@ export function workspace(root, { change, back, save, project }) {
       }));
   }
 
+  // Says plainly which software simulated this, and gives its own file, so that an engineer can open it there.
+  function simulated(v) {
+    const ran = v.used.filter((u) => SIMULATES.includes(u.name)).map((u) => `${u.name} ${u.version}`.trim());
+    const own = v.files.filter((f) => /\.(inp|cir|net|zip|dwxmz)$/i.test(f.name));
+    return el("div", { className: `ran${ran.length ? "" : " own"}` },
+      el("p", {}, ran.length ? "UEI ran " : "Simulated with UEI's own calculation. ", ran.length ? el("b", { textContent: ran.join(" and ") }) : "", ran.length ? " for this design. It runs again each time you change a value." : "No separate simulation software was used."),
+      ...(ran.length ? own.map((f) => el("button", { type: "button", textContent: f.name, title: "Download the file the software used", onclick: () => save(f) })) : []));
+  }
+
   function paint() {
     const v = now(), before = versions[at - 1], items = v.show.filter((s) => WHERE[s.kind] === tab), list = of("check"), failed = list.filter((c) => !c.passed).length;
     closeSpot();
@@ -105,7 +117,7 @@ export function workspace(root, { change, back, save, project }) {
     if (!has(tab)) { tab = TABS.find(([n]) => has(n))[0]; return paint(); }
     tabs.replaceChildren(...TABS.filter(([n]) => has(n)).map(([n, label]) => el("button", { type: "button", role: "tab", ariaSelected: String(n === tab), textContent: label, onclick: () => choose(n) })));
     const old = Object.fromEntries((before ? of("result", before) : []).map((r) => [r.name, r.value]));
-    main.replaceChildren(...(tab === "results" ? [tiles(of("result"), old), list.length ? checks(list) : "", ...items.map((i) => draw(i))] : tab === "steps" ? [of("step").length ? steps(of("step")) : "", ...of("table").map((t) => draw(t)), of("assume").length ? assumptions(of("assume")) : "", el("details", { className: "code" }, el("summary", { textContent: "See what the AI wrote" }), el("pre", { textContent: v.code }))] : items.map((i) => draw(i, editHere))));
+    main.replaceChildren(...(tab === "results" ? [tiles(of("result"), old), list.length ? checks(list) : "", ...items.map((i) => draw(i))] : tab === "steps" ? [of("step").length ? steps(of("step")) : "", ...of("table").map((t) => draw(t)), of("assume").length ? assumptions(of("assume")) : "", el("details", { className: "code" }, el("summary", { textContent: "See what the AI wrote" }), el("pre", { textContent: v.code }))] : [tab === "model" ? simulated(v) : "", ...items.map((i) => draw(i, editHere))]));
     inputs();
     downloads();
   }
