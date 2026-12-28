@@ -320,10 +320,16 @@ class Plant:
                 worst = max(worst, max((abs(s[c] - old[c]) for c in {*s.n, *old.n}), default=0) / max(s.total, 1e-9), abs(s._T - old._T) / 1e4)
             if worst < 1e-7:
                 break
+            for k, s in self.closed.items():
+                falls = [b[k].P - a[k].P for a, b in past[-3:]] + [s.P - self.held[k].P]
+                uei._need(len(falls) < 4 or max(falls) > -1e-3, f'the recycle "{k}" comes back at a lower pressure than it left, every time round. Put p.compress or p.pump before p.close, up to the pressure of the unit it enters')
             past.append(({k: self.held[k] for k in self.closed}, dict(self.closed)))
             self.held = self._next(past[-5:])
         else:
             raise RuntimeError(f"the recycles did not settle after {self.rounds} rounds. A purge that is too small is the usual reason")
+        cold = [u for u in self.units if u.by == "fired" and u.heat > 0 and not u.info.get("fuelled")]
+        spare = sum(u.info["asked"] for u in self.units if u.kind == "furnace") - sum(u.heat for u in self.units if u.info.get("fuelled"))
+        uei._need(not cold or spare >= .999 * sum(u.heat for u in cold), f"the fired heater {', '.join(u.tag for u in cold)} has no fuel. Add {cold[0].tag if cold else ''} to the duty of p.burn, or leave duty out so that it covers every fired heater before it")
         for s in self.streams:
             if s.goes is None and s.total > 0 and s.role != "product":
                 s.role, s.end = "product", s.end or s.name
@@ -336,7 +342,7 @@ class Plant:
                 x.n = {c: v * k for c, v in x.n.items()}
             for u in self.units:
                 u.heat, u.power = u.heat * k, u.power * k
-                u.info = {a: (v * k if a in ("reboiler", "surplus", "released") else v) for a, v in u.info.items()}
+                u.info = {a: (v * k if a in ("reboiler", "surplus", "released", "asked") else v) for a, v in u.info.items()}
         real = [s for s in self.streams if s.total > 0 and s.role != "recycle"]
         for i, s in enumerate(real, 1):
             s.number = i
@@ -635,14 +641,19 @@ class Plant:
         self._unit(tag, "valve", label, [stream], [out])
         return out
 
-    def burn(self, tag, fuels, duty, makeup=None, makeup_name="Fuel gas make-up", air_excess=0.10, T_air=25.0, T_stack=150.0, loss=0.02, P=1.05, label="Burners and stack", name="Flue gas"):
-        """Burn fuels with air for the heat of fired heaters. duty is in MW, or a list of the tags of those heaters.
+    def burn(self, tag, fuels, duty=None, makeup=None, makeup_name="Fuel gas make-up", air_excess=0.10, T_air=25.0, T_stack=150.0, loss=0.02, P=1.05, label="Burners and stack", name="Flue gas"):
+        """Burn fuels with air for the heat of fired heaters. duty is a list of the tags of those heaters, or None for all of them so far, or MW.
         makeup is the composition of extra fuel, which is added only as needed. Heat that is left over raises steam."""
         fuels = [s for s in (fuels if isinstance(fuels, (list, tuple)) else [fuels] if fuels else []) if s.total > 0]
+        if duty is None:
+            duty = [u.tag for u in self.units if u.by == "fired" and not u.info.get("fuelled")]
         if isinstance(duty, (list, tuple, str)):
             tags = [duty] if isinstance(duty, str) else duty
             uei._need(all(t in self.tags for t in tags), f"{tag}: duty names a unit that has not been made yet")
             duty = sum(u.heat for u in self.units if u.tag in tags)
+            for u in self.units:
+                if u.tag in tags:
+                    u.info["fuelled"] = tag
         def fire(streams):
             n, H = {}, sum(s.enthalpy() for s in streams)
             for s in streams:
@@ -669,7 +680,7 @@ class Plant:
         air, flue, got, low = fire(fuels)
         air.role, air.end, flue.name = "feed", "Air", name
         self.streams += [air, flue]
-        self._unit(tag, "furnace", label, [*fuels, air], [flue], (flue.enthalpy() - sum(s.enthalpy() for s in [*fuels, air])) / 3.6e6, by="burner", released=low, surplus=max(0.0, got - duty), lost=loss)
+        self._unit(tag, "furnace", label, [*fuels, air], [flue], (flue.enthalpy() - sum(s.enthalpy() for s in [*fuels, air])) / 3.6e6, by="burner", released=low, asked=duty, surplus=max(0.0, got - duty), lost=loss)
         return flue
 
     # ---------- After the run ----------
@@ -791,8 +802,9 @@ class Plant:
         energy = (sum(s.energy for s in ins) + power + max(heat, 0), sum(s.energy for s in outs) + max(-heat, 0))
         return mass, element, energy, heat, power
 
-    def report(self, main=None, captured=None):
-        """Results, checks and every table: streams, material and energy balances, utilities, equipment."""
+    def report(self, main=None, captured=None, capture=None, purity=None):
+        """Results, checks and every table: streams, material and energy balances, utilities, equipment.
+        capture is the part of all carbon that must be captured and purity that of the main product, in %: both become checks of the simulated result."""
         import cantera as ct
         real, seen = self.real, {c: max((s.x(c) for s in self.real), default=0) for c in NAMES}
         show = [c for c, v in sorted(seen.items(), key=lambda i: -sum(s[i[0]] for s in self.real)) if v > 1e-4]
@@ -821,6 +833,15 @@ class Plant:
         uei.check("Every element balances", part < 1e-3 or abs(element[worst][1] - element[worst][0]) < 1e-3, f"{', '.join(element)} were counted in every feed and product. The worst is {worst}, off by {part:.1e}")
         gap = abs(energy[1] - energy[0]) / energy[0]
         uei.check("Energy balance: energy in equals energy out", gap < 5e-3, f"{energy[0]:,.2f} MW in, {energy[1]:,.2f} MW out, difference {gap:.1e}")
+        if self.goal and self.goal[1]:
+            want, have = self.goal[2], self.goal[0][self.goal[1]]
+            uei.check("The plant makes the amount asked for", abs(have / want - 1) < 1e-3, f"{have:,.0f} kmol/h of {self.goal[1]} in {self.goal[0].name}, {want:,.0f} kmol/h asked for")
+        if purity is not None:
+            uei.check(f"{main.name} is at least {purity:g} mol% {best}", 100 * main.x(best) >= purity, f"{100 * main.x(best):.2f} mol% in the simulation")
+        if capture is not None:
+            uei._need(held is not None and carbon, "report cannot find the captured CO2. Give it as captured=stream")
+            part = 100 * sum(held.n[c] * atoms(c).get("C", 0) for c in held.n) / carbon
+            uei.check(f"At least {capture:g}% of the carbon is captured", part >= capture, f"{part:.1f}% of all the carbon that enters, fuel included, leaves in {held.name}")
         if self.closed:
             uei.check("The recycles settled", True if self.rounds < 160 else False, f"{', '.join(self.closed)}: the same after {self.rounds} rounds, to 1 part in 10 million")
         for u in self.units:  # The equilibrium from Cantera against published equations.

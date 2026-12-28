@@ -213,7 +213,7 @@ def build(p):
     f = p.feed("Fuel", {"CH4": 1}, 25, 1.5, 100); o = p.feed("Air", {"O2": 200, "N2": 752}, 25, 1.5, 952); f = p.reactor("R-1", [f, o], dp=0, species=["CH4", "O2", "N2", "CO2", "H2O", "CO", "H2", "NO"]); seen["flame"] = f.T
     w = p.feed("Gas", {"CO": 1, "H2O": 2}, 400, 20, 1000); w = p.reactor("R-2", w, T=400, reactions=["CO + H2O = CO2 + H2"], dp=0); seen["shift"] = w["CO2"] * w["H2"] / w["CO"] / w["H2O"]
     n = p.feed("Fresh gas", {"H2": 3, "N2": 1, "Ar": .02}, 40, 150, 1000); r = p.recycle("Loop", {"H2": 3000, "N2": 1000}, 40, 150)
-    m = p.reactor("R-3", p.mix("M-1", [n, r]), T=420, reactions=["N2 + 3 H2 = 2 NH3"], dp=0); seen["ammonia"] = 100 * m.x("NH3"); m = p.heat("E-3", m, -20, dp=0); x = p.flash("V-2", m, dp=0); p.product("Ammonia", x.liquid)
+    m = p.reactor("R-3", p.heat("H-3", p.mix("M-1", [n, r]), 420, by="electric", dp=0), T=420, reactions=["N2 + 3 H2 = 2 NH3"], dp=0); seen["ammonia"] = 100 * m.x("NH3"); m = p.heat("E-3", m, -20, dp=0); x = p.flash("V-2", m, dp=0); p.product("Ammonia", x.liquid)
     out, back = p.split("S-1", x.gas, [.03, .97]); p.product("Purge", out); p.close("Loop", back)
 p = uei.Plant("Test", build); p.report(); p.drawing(); p.show()
 uei.log(seen, p.rounds)
@@ -228,8 +228,12 @@ s = p.stream("Purge"); uei.check("argon only leaves with the purge", near(s["Ar"
 uei.check("most of the gas becomes ammonia", bool(p.stream("Ammonia")["NH3"] > .85 * 2 * p.stream("Fresh gas")["N2"]))
 def mixed(p): a, b = p.separate("C-1", p.feed("Gas", {"H2": 1, "CO2": 1}, 40, 20), {"CO2": .9})
 def twice(p): g = p.feed("Gas", {"CH4": 1}, 40, 2); p.burn("F-1", [g], duty=1); p.product("Gas out", g)
+def falling(p):
+    x = p.flash("V-1", p.heat("E-1", p.mix("M-1", [p.feed("Gas", {"H2": 1, "H2O": 1}, 40, 20), p.recycle("Loop", {"H2": 10}, 40, 20)]), 30)); p.product("Water", x.liquid)
+    out, back = p.split("S-1", x.gas, [.2, .8]); p.product("Out", out); p.close("Loop", back)
+def unlit(p): p.product("Out", p.heat("H-1", p.feed("Gas", {"H2": 1}, 40, 20), 500, by="fired"))
 def idle(p, sc): p.product("Out", p.heat("E-1", p.feed("Gas", {"H2": 1}, 40, 20), 80))
-for made, more, word in ((mixed, {}, "x.removed and x.rest"), (twice, {}, "already goes to F-1"), (idle, {"sc": 2}, "never uses its setting sc")):
+for made, more, word in ((mixed, {}, "x.removed and x.rest"), (twice, {}, "already goes to F-1"), (idle, {"sc": 2}, "never uses its setting sc"), (unlit, {}, "H-1 has no fuel"), (falling, {}, "p.compress or p.pump before p.close")):
     try: uei.Plant("Wrong", made, **more); uei.check(f"refused: {made.__name__}", False)
     except ValueError as e: uei.check(f"refused: {made.__name__}", word in str(e), str(e))
 for wrong in ("CO + H2O = CO2", "CO + XX = CO2"):

@@ -256,6 +256,7 @@ def flowsheet(title, units, streams, instruments=()):
     start = (left + right) / 2 - gx * most / 2
     place = {u: (start + (column[u] - begin[band[u]]) * gx, line[band[u], rows[u]]) for u in order}
     zoom = max(.6, min(1.15, gx / 46 if most else 1.15, gy / 56))
+    small, letters = max(.74, min(1, gy / 40)), int(max(13, min(24, gx / 2.5)))  # Lettering for a crowded sheet, and how long a line of it may be.
     size = {u: (UNITS[units[u]["kind"]][0] * zoom, UNITS[units[u]["kind"]][1] * zoom) for u in order}
     outs, ins = {u: [] for u in order}, {u: [] for u in order}
     for i, s in enumerate(streams):
@@ -273,7 +274,7 @@ def flowsheet(title, units, streams, instruments=()):
         a, b = port(s["from"], i, 1), port(s["to"], i, -1)
         layer = {"hot": "hot", "cold": "cold"}.get(s.get("tone"), "pipe")
         if i not in back and band[s["from"]] != band[s["to"]]:  # On to the next band.
-            edge, below = max(p[0] + size[u][0] / 2 for u, p in place.items() if band[u] == band[s["from"]]) + 9, (min(line[k] for k in line if k[0] == band[s["from"]]) + max(line[k] for k in line if k[0] == band[s["to"]])) / 2 + 3
+            edge, below = max(p[0] + size[u][0] / 2 for u, p in place.items() if band[u] == band[s["from"]]) + 9, max(p[1] + size[u][1] / 2 for u, p in place.items() if band[u] == band[s["to"]]) + 5
             head = b[0] - 9
             path = [a, (edge, a[1]), (edge, below), (head, below), (head, b[1]), b]
             tag = ((edge + head) / 2, below)
@@ -300,7 +301,7 @@ def flowsheet(title, units, streams, instruments=()):
             if note and not (k == 0 and units[s["to"]].get("label") == note or k == 0 and units[s["from"]].get("label") == note):
                 sheet.text(x, y + 5.6 if k == 0 else y - 8.4, note, 2.1, "middle", input=s.get("input") if k == 1 or not s.get("note") else None)
     for u in order:
-        _symbol(sheet, units[u], place[u], size[u], zoom)
+        _symbol(sheet, units[u], place[u], size[u], zoom, small, letters)
     placed = {}
     for t in instruments:
         on = t["on"]
@@ -321,15 +322,15 @@ def flowsheet(title, units, streams, instruments=()):
     return sheet
 
 
-def _symbol(sheet, u, at, size, zoom):
+def _symbol(sheet, u, at, size, zoom, small=1.0, letters=13):
     (x, y), (w, h), kind, name = at, size, u["kind"], u["id"]
     P = lambda *pts: [(x + a * w / 2, y + b * h / 2) for a, b in pts]
     fill = {"exchanger": "peach", "heater": "rose", "cooler": "sky", "furnace": "rose", "pump": "mint", "compressor": "mint", "expander": "mint", "reactor": "butter", "column": "lilac", "vessel": "sky", "drum": "sky", "tank": "sky"}.get(kind, "paper")
     if kind in ("feed", "product"):
         s = 1 if kind == "feed" else -1
-        lines = wrap(u.get("label") or name, 10)
+        lines = wrap(u.get("label") or name, max(10, int(letters * .7)))
         for k, line in enumerate(lines):
-            sheet.text(x + (6 if s > 0 else -3), y - 1.4 + (len(lines) - 1) * 2.8 - k * 5.6, line, 2.6, "end" if s > 0 else "start", bold=True, part=name)
+            sheet.text(x + (6 if s > 0 else -3), y - 1.4 + (len(lines) - 1) * 2.8 * small - k * 5.6 * small, line, 2.6 * small, "end" if s > 0 else "start", bold=True, part=name)
         return
     if kind in ("exchanger", "heater", "cooler"):
         sheet.circle(x, y, w / 2, fill=fill, part=name)
@@ -374,11 +375,11 @@ def _symbol(sheet, u, at, size, zoom):
             sheet.text(x, y - 1, u.get("label") or name, 2.6, "middle", part=name)
             return
         sheet.poly(P((-1, -1), (1, 1)), "hidden", closed=False, part=name)
-    base = y - h / 2 * (1.3 if kind == "pump" else 1) - 5.6
-    sheet.text(x, base, name, 2.6, "middle", bold=True, input=u.get("input") if not u.get("note") else None, part=name)
-    for line in wrap(u.get("label") or "", 13):
+    base = y - h / 2 * (1.3 if kind == "pump" else 1) - 5.6 * small
+    sheet.text(x, base, name, 2.6 * small, "middle", bold=True, input=u.get("input") if not u.get("note") else None, part=name)
+    for line in wrap(u.get("label") or "", letters):
         if line:
-            base -= 5
-            sheet.text(x, base, line, 2.1, "middle", part=name)
+            base -= 5 * small
+            sheet.text(x, base, line, 2.1 * small, "middle", part=name)
     if u.get("note"):
-        sheet.text(x, base - 5.4, u["note"], 2.1, "middle", layer="dim", input=u.get("input"), part=name)
+        sheet.text(x, base - 5.4 * small, u["note"], 2.1 * small, "middle", layer="dim", input=u.get("input"), part=name)

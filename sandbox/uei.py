@@ -151,8 +151,11 @@ def table(title, columns, rows, tab=None):
     _add({"kind": "table", "title": _short(title), "columns": [_short(c) for c in columns], "rows": clean, "tab": tab})
 
 
-def input(name, value, unit="", low=None, high=None, group="Design", choices=None, key=None):
+def input(name, value, unit="", low=None, high=None, *more, group=None, choices=None, key=None):
     """A value of the design that the person can change. Returns the value to use."""
+    for extra in more:  # A group or a list of choices may also come without its name.
+        group, choices = (group or extra, choices) if isinstance(extra, str) else (group, choices or extra)
+    group = group or "Design"
     key = re.sub(r"\W+", "_", (key or name).lower()).strip("_")
     _need(all(i["key"] != key for i in _inputs), f'there are two inputs called "{name}"')
     _need(len(_inputs) < 60, "too many inputs")

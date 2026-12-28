@@ -59,10 +59,8 @@ def build(p, T, sc):
     p.product("CO2 to storage", p.compress("K-101", c.removed, 150, label="CO2 compressor")); p.product("Hydrogen product", a.removed)
     p.burn("F-101", [a.rest], ["H-101"], makeup={"CH4": 1}); p.scale(a.removed, "H2", goal, "MMSCFD")
 p = uei.Plant("Blue hydrogen plant", build, T=T, sc=sc)
-p.report(); p.drawing()
+p.report(capture=90, purity=99.9); p.drawing()
 p.show(sweeps=[("Effect of the reformer temperature", "T", [950, 975, 1000, 1025, 1050], {"Natural gas, MMSCFD": lambda q: q.stream("Natural gas").mmscfd}, "reformer outlet, °C", "MMSCFD")])
-held = p.stream("CO2 to storage")["CO2"] / sum(s[c] * n for s in p.feeds for c, n in (("CH4", 1), ("CO2", 1), ("C2H6", 2), ("C3H8", 3)))
-uei.check("At least 90% of the carbon is captured", held >= .9, f"{100 * held:.1f}%")
 '''
 PUMPBASE = '''
 import gmsh, numpy as np

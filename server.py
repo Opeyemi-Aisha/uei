@@ -2,6 +2,7 @@
 
 Settings are environment variables. See README.md.
 """
+import ast
 import base64
 import hashlib
 import hmac
@@ -518,6 +519,23 @@ def design_note(chat):
     return f'\n\n[The design in the workspace now: "{d["title"]}", version {chat["at_design"] + 1}. Values the person changed: {json.dumps(d["values"]) if d["values"] else "none"}. Its results: {d["summary"][:3500]}\nIts script:\n{d["code"][:40000]}\n]'
 
 
+def hollow_checks(code):
+    """Checks that only compare values the person typed in, so they say nothing about the design."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return []
+    call = lambda n, name: isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) and n.func.value.id == "uei" and n.func.attr == name
+    typed = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) and call(n.value, "input") for t in n.targets if isinstance(t, ast.Name)}
+    found = []
+    for n in ast.walk(tree):
+        if call(n, "check") and len(n.args) > 1 and isinstance(n.args[0], ast.Constant):
+            used = {m.id for m in ast.walk(n.args[1]) if isinstance(m, ast.Name)} - {"bool", "abs", "float", "round", "min", "max"}
+            if used <= typed and not any(isinstance(m, (ast.Attribute, ast.Subscript)) for m in ast.walk(n.args[1])):
+                found.append(str(n.args[0].value))
+    return found
+
+
 def make_design(chat, title, change, code, values, who):
     """Run a design script. It only becomes the design if it runs and has something to show."""
     done = run_code(code, lambda: chat["stop"], values)
@@ -588,6 +606,9 @@ def carry_out(chat, name, given, tools, say):
             done["summary"] += "\nWarning: this design has no drawing and no 3D model. Add one."
         if done["ok"]:
             chat["unfinished"] = f"The design fails its own checks: {', '.join(bad)[:400]}." if bad else ""
+            if hollow := hollow_checks(code or ""):
+                done["summary"] += f"\nNot finished: the check {', '.join(hollow)[:300]} only looks at a value that was typed in, not at a result, so it proves nothing. Compare a computed result with the requirement and call design again now."
+                chat["unfinished"] += f" The check {', '.join(hollow)[:300]} proves nothing, because it compares an input instead of a computed result."
         kinds, script = {i["kind"] for i in done["show"]}, code or ""
         if done["ok"] and "flowsheet(" in script and "Plant(" not in script and "epanet(" not in script:
             done["summary"] += "\nThe design is not finished: a process plant needs its full simulation, material and energy balances, equipment list and P&IDs. Rebuild it with uei.Plant, p.report(), p.drawing() and p.show(), and call design again now."

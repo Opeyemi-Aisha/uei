@@ -11,7 +11,12 @@ function inline(text) {
   return [...parts, text.slice(last)];
 }
 
+// Some models write H$_2$ or $CO_2$ whatever they are told.
+const DOWN = "₀₁₂₃₄₅₆₇₈₉", UP = "⁰¹²³⁴⁵⁶⁷⁸⁹", small = (set) => (_, a, b) => (a ?? b).replace(/\d/g, (d) => set[d]);
+const plain = (text) => text.replace(/\$([^$\n]{1,60})\$/g, (all, m) => (/[_^\\]/.test(m) ? m.replace(/\\(?:text|mathrm|mathbf)\{([^}]*)\}/g, "$1").replace(/_(?:\{(\d+)\}|(\d))/g, small(DOWN)).replace(/\^(?:\{(\d+)\}|(\d))/g, small(UP)).replace(/\\circ/g, "°").replace(/\^°/g, "°").replace(/\\times/g, "×").replace(/\\(?:approx|sim)/g, "≈").replace(/\\geq?/g, "≥").replace(/\\leq?/g, "≤").replace(/\\%/g, "%").replace(/\\[,; ]/g, " ") : all));
+
 export function words(text) {
+  text = plain(text);
   const out = document.createDocumentFragment(), lines = text.replace(/\r/g, "").split("\n");
   const cells = (line) => line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
   for (let i = 0; i < lines.length;) {
