@@ -47,10 +47,10 @@ function fit(node, draw) {
 }
 const figure = (title, ...children) => el("figure", {}, title ? el("figcaption", { textContent: title }) : null, ...children);
 
-function plot({ title, x, series, xLabel, yLabel }) {
+function plot({ title, x, series, marks: names, xLabel, yLabel }) {
   const box = el("div", { className: "chart" }), tip = el("div", { className: "tip", hidden: true });
   const keys = series.length > 1 ? el("div", { className: "keys" }, ...series.map((s, i) => { const dot = el("i"); dot.style.background = LINES[i]; return el("span", {}, dot, s.name); })) : null;
-  let xl = Math.min(...x), xh = Math.max(...x), yl = Math.min(...series.flatMap((s) => s.y)), yh = Math.max(...series.flatMap((s) => s.y));
+  let xl = Math.min(...x), xh = Math.max(...x), yl = Math.min(...series.flatMap((s) => s.y.filter((v) => v !== null))), yh = Math.max(...series.flatMap((s) => s.y));
   if (yl > 0 && yl < 0.35 * yh) yl = 0;
   if (yh < 0 && yh > 0.35 * yl) yh = 0;
   const pad = (yh - yl || Math.abs(yh) || 1) * 0.06;
@@ -62,12 +62,14 @@ function plot({ title, x, series, xLabel, yLabel }) {
     const px = (v) => left + (right - left) * (v - xl) / (xh - xl), py = (v) => bottom - (bottom - top) * (v - yl) / (yh - yl);
     const pic = svg("svg", { viewBox: `0 0 ${w} ${h}`, width: w, height: h, role: "img", "aria-label": `${title}. ${series.map((s) => s.name).join(", ")}` });
     for (const v of marks) pic.append(svg("line", { x1: left, x2: right, y1: py(v), y2: py(v), class: v === 0 ? "zero" : "grid" }), svg("text", { x: left - 8, y: py(v) + 4.5, "text-anchor": "end" }, show(v)));
-    for (const v of ticks(xl, xh, Math.max(3, Math.floor(w / 110)))) pic.append(svg("text", { x: px(v), y: bottom + 20, "text-anchor": "middle" }, show(v)));
+    if (names) x.forEach((v, i) => pic.append(svg("text", { x: px(v), y: bottom + 20, "text-anchor": "middle" }, names[i])));
+    else for (const v of ticks(xl, xh, Math.max(3, Math.floor(w / 110)))) pic.append(svg("text", { x: px(v), y: bottom + 20, "text-anchor": "middle" }, show(v)));
     pic.append(svg("text", { x: left, y: 13, class: "name" }, yLabel || (series.length === 1 ? series[0].name : "")), svg("text", { x: right, y: h - 5, "text-anchor": "end", class: "name" }, xLabel));
     series.forEach((s, i) => {
-      const d = s.y.map((v, k) => `${k ? "L" : "M"}${px(x[k]).toFixed(1)} ${py(v).toFixed(1)}`).join("");
+      const d = s.y.map((v, k) => (v === null ? "" : `${k && s.y[k - 1] !== null ? "L" : "M"}${px(x[k]).toFixed(1)} ${py(v).toFixed(1)}`)).join("");
       if (series.length === 1) { const base = py(Math.min(yh, Math.max(yl, 0))); pic.append(svg("path", { d: `${d}L${px(x.at(-1))} ${base}L${px(x[0])} ${base}Z`, fill: LINES[0], opacity: 0.1 })); }
       pic.append(svg("path", { d, fill: "none", stroke: LINES[i], "stroke-width": 2.5, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+      if (names) s.y.forEach((v, k) => v !== null && pic.append(svg("circle", { cx: px(x[k]), cy: py(v), r: 3, fill: LINES[i] })));
     });
     const guide = svg("line", { y1: top, y2: bottom, class: "guide", visibility: "hidden" }), dots = series.map((_, i) => svg("circle", { r: 5, fill: LINES[i], stroke: "#fff", "stroke-width": 2, visibility: "hidden" }));
     pic.append(guide, ...dots);
@@ -76,8 +78,8 @@ function plot({ title, x, series, xLabel, yLabel }) {
       let k = 0;
       x.forEach((v, i) => { if (Math.abs(v - at) < Math.abs(x[k] - at)) k = i; });
       guide.setAttribute("x1", px(x[k])); guide.setAttribute("x2", px(x[k])); guide.setAttribute("visibility", "visible");
-      dots.forEach((dot, i) => { dot.setAttribute("cx", px(x[k])); dot.setAttribute("cy", py(series[i].y[k])); dot.setAttribute("visibility", "visible"); });
-      tip.replaceChildren(el("b", { textContent: `${show(x[k])} ${xLabel}`.trim() }), ...series.map((s, i) => { const dot = el("i"); dot.style.background = LINES[i]; return el("div", {}, dot, `${s.name}: ${show(s.y[k])}`); }));
+      dots.forEach((dot, i) => { const v = series[i].y[k]; dot.setAttribute("cx", px(x[k])); dot.setAttribute("cy", py(v ?? yl)); dot.setAttribute("visibility", v === null ? "hidden" : "visible"); });
+      tip.replaceChildren(el("b", { textContent: names ? `${xLabel} ${names[k]}` : `${show(x[k])} ${xLabel}`.trim() }), ...series.map((s, i) => { const dot = el("i"); dot.style.background = LINES[i]; return s.y[k] === null ? "" : el("div", {}, dot, `${s.name}: ${show(s.y[k])}`); }));
       tip.hidden = false;
       const half = tip.offsetWidth / 2;
       tip.style.left = `${Math.min(w - half - 4, Math.max(half + 4, px(x[k])))}px`;
@@ -463,7 +465,7 @@ export function sheet({ title, items, views = [] }, edit) {
 
 export function table({ title, columns, rows }) {
   const numeric = columns.map((_, i) => rows.every((r) => typeof r[i] === "number" || r[i] === ""));
-  return figure(title, el("div", { className: "scroll" }, el("table", {}, el("thead", {}, el("tr", {}, ...columns.map((c, i) => el("th", { textContent: c, className: numeric[i] ? "number" : "" })))), el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { textContent: show(v), className: numeric[i] ? "number" : "" }))))))));
+  return figure(title, el("div", { className: "scroll" }, el("table", {}, el("thead", {}, el("tr", {}, ...columns.map((c, i) => el("th", { textContent: c, className: numeric[i] ? "number" : "" })))), el("tbody", {}, ...rows.map((r) => el("tr", {}, ...r.map((v, i) => el("td", { textContent: show(v), className: numeric[i] ? "number" : /^\S{1,24}$/.test(v) ? "whole" : "" }))))))));
 }
 export function steps(items) {
   return figure("Main steps", el("div", { className: "scroll" }, el("table", { className: "steps-table" }, el("tbody", {}, ...items.map((s) => el("tr", {}, el("td", {}, el("b", { textContent: s.name }), el("span", { textContent: s.formula })), el("td", { className: typeof s.value === "number" ? "number" : "", textContent: `${show(s.value)} ${s.unit}`.trim() })))))));

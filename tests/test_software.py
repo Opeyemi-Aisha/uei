@@ -200,6 +200,36 @@ t = uei.Frame(); t.node("A", 0); t.node("B", 4); t.node("C", 2, 2)
 for n, a, b in (("1", "A", "C"), ("2", "C", "B"), ("3", "A", "B")): t.member(n, a, b, "SHS 60x4", kind="tie")
 t.support("A"); t.support("B", "roller"); t.node_load("C", down=50e3); w = t.solve(strength={"imposed": 1.0}); uei.check("truss", abs(w.members["3"]["axial"]-25e3) < 1 and abs(w.members["1"]["axial"]+50e3/2**.5) < 1, str(w.members)); w.report()
 '''
+CASES["Plant simulator: properties, equilibrium, combustion and a recycle"] = '''
+import numpy as np, plants
+near = lambda a, b, part=.01: bool(abs(a / b - 1) < part)
+uei.check("heating value of methane and hydrogen", near(plants.heating_value("CH4"), 802300, .002) and near(plants.heating_value("H2"), 241820, .002))
+uei.check("boiling heat of water at 100 °C", near(-plants.h_liquid("H2O", 373.15) / 18.015, 2257, .01), str(-plants.h_liquid("H2O", 373.15) / 18.015))
+seen = {}
+def build(p):
+    a = p.feed("Steam", {"H2O": 1}, 400, 40, 1000); a = p.heat("E-1", a, 40, dp=0); seen["steam"] = -p.units[-1].heat
+    b = p.feed("Wet gas", {"N2": .8, "H2O": .2}, 150, 2, 1000); b = p.heat("E-2", b, 40, dp=0); gas, water = p.flash("V-1", b, dp=0); seen["dew"] = gas.x("H2O")
+    c = p.feed("Air to compress", {"N2": .79, "O2": .21}, 25, 1, 1000); c = p.compress("K-1", c, 3, stages=1, efficiency=1); seen["hot"] = c.T
+    f = p.feed("Fuel", {"CH4": 1}, 25, 1.5, 100); o = p.feed("Air", {"O2": 200, "N2": 752}, 25, 1.5, 952); f = p.reactor("R-1", [f, o], dp=0, species=["CH4", "O2", "N2", "CO2", "H2O", "CO", "H2", "NO"]); seen["flame"] = f.T
+    w = p.feed("Gas", {"CO": 1, "H2O": 2}, 400, 20, 1000); w = p.reactor("R-2", w, T=400, reactions=["CO + H2O = CO2 + H2"], dp=0); seen["shift"] = w["CO2"] * w["H2"] / w["CO"] / w["H2O"]
+    n = p.feed("Fresh gas", {"H2": 3, "N2": 1, "Ar": .02}, 40, 150, 1000); r = p.recycle("Loop", {"H2": 3000, "N2": 1000}, 40, 150)
+    m = p.reactor("R-3", p.mix("M-1", [n, r]), T=420, reactions=["N2 + 3 H2 = 2 NH3"], dp=0); seen["ammonia"] = 100 * m.x("NH3"); m = p.heat("E-3", m, -20, dp=0); m, liquid = p.flash("V-2", m, dp=0); p.product("Ammonia", liquid)
+    out, back = p.split("S-1", m, [.03, .97]); p.product("Purge", out); p.close("Loop", back)
+p = uei.Plant("Test", build); p.report(); p.drawing(); p.show()
+uei.log(seen, p.rounds)
+from CoolProp.CoolProp import PropsSI
+real = (PropsSI("H", "T", 673.15, "P", 40e5, "Water") - PropsSI("H", "T", 313.15, "P", 40e5, "Water")) * 18.015 / 3.6e6
+uei.check("steam to water agrees with the steam tables", near(seen["steam"], real, .01), f"{seen['steam']} {real}")
+uei.check("water left in the gas is its vapour pressure", near(seen["dew"], PropsSI("P", "T", 313.15, "Q", 0, "Water") / 2e5, .001))
+uei.check("air compressed three times without loss", near(seen["hot"] + 273.15, 298.15 * 3 ** (.2857), .01), str(seen["hot"]))
+uei.check("flame of methane in air", bool(abs(seen["flame"] - 1950) < 30), str(seen["flame"]))
+uei.check("shift constant at 400 °C", near(seen["shift"], 11.7, .12), str(seen["shift"]))
+s = p.stream("Purge"); uei.check("argon only leaves with the purge", near(s["Ar"], p.stream("Fresh gas")["Ar"], .001))
+uei.check("most of the gas becomes ammonia", bool(p.stream("Ammonia")["NH3"] > .85 * 2 * p.stream("Fresh gas")["N2"]))
+for wrong in ("CO + H2O = CO2", "CO + XX = CO2"):
+    try: plants._reaction(wrong); uei.check("wrong reaction refused", False)
+    except Exception as e: uei.check(f"refused: {wrong}", "balanced" in str(e) or "know" in str(e), str(e))
+'''
 CASES["Shell and tube: simulation against the design formula"] = '''
 a = {"rho": 750, "cp": 2840, "mu": .34e-3, "k": .19}; b = {"rho": 995, "cp": 4200, "mu": .8e-3, "k": .59}
 for n in (1, 2, 4, 6):

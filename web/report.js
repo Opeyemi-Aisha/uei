@@ -81,7 +81,11 @@ export async function report(design, about) {
     rows.forEach((r) => line(r, false));
     y += 4;
   }
-  const fit = (columns, rows) => { type(8.5); const need = columns.map((c, i) => Math.min(70, Math.max(12, ...[c, ...rows.map((r) => r[i])].map((v) => pdf.getTextWidth(show(v)) + 5)))), all = need.reduce((a, b) => a + b); return need.map((n) => n * W / all); };
+  const fit = (columns, rows) => { type(8.5); const cells = columns.map((c, i) => [c, ...rows.map((r) => r[i])].map(show)), wide = (t) => pdf.getTextWidth(t) + 5, sum = (a) => a.reduce((x, y) => x + y, 0);
+    const least = cells.map((c) => Math.min(40, Math.max(9, ...c.flatMap((t) => t.split(" ")).map(wide)))), want = cells.map((c, i) => Math.max(least[i], Math.min(70, ...[Math.max(...c.map(wide))])));  // No word is broken when there is room for it.
+    if (sum(least) >= W) return least.map((n) => n * W / sum(least));
+    const more = want.map((n, i) => n - least[i]), spare = W - sum(least), k = sum(more) > spare ? spare / sum(more) : 1, out = least.map((n, i) => n + more[i] * k), left = (W - sum(out)) / out.length;
+    return out.map((n) => n + left); };
 
   pdf.setFillColor(MINT).rect(0, 0, 210, 46, "F");
   type(22, true); const lines = pdf.splitTextToSize(about.title, W).slice(0, 2); pdf.text(lines, L, 20);
@@ -109,21 +113,28 @@ export async function report(design, about) {
   for (const p of of("plot")) {
     room(78); y += 4; para(p.title, { size: 11, bold: true, after: 5 });
     const ys = p.series.flatMap((s) => s.y), x0 = L + 16, x1 = L + W - 4, top = y, low = y + 52, xs = [Math.min(...p.x), Math.max(...p.x)];
-    let a = Math.min(...ys), b = Math.max(...ys);
+    let a = Math.min(...ys.filter((v) => v !== null)), b = Math.max(...ys);
     if (a > 0 && a < 0.35 * b) a = 0;
     if (b < 0 && b > 0.35 * a) b = 0;
     if (a === b) { a -= Math.abs(a) || 1; b += Math.abs(b) || 1; }
     const px = (v) => x0 + (x1 - x0) * (v - xs[0]) / (xs[1] - xs[0] || 1), py = (v) => low - (low - top) * (v - a) / (b - a);
     type(8, false, SOFT); pdf.setLineWidth(0.15).setDrawColor("#cfe3d6");
     for (const v of ticks(a, b, 5)) { pdf.line(x0, py(v), x1, py(v)); pdf.text(show(v), x0 - 2, py(v) + 1, { align: "right" }); }
-    for (const v of ticks(...xs, 7)) pdf.text(show(v), px(v), low + 4.5, { align: "center" });
+    if (p.marks) p.x.forEach((v, i) => pdf.text(p.marks[i], px(v), low + 4.5, { align: "center" }));
+    else for (const v of ticks(...xs, 7)) pdf.text(show(v), px(v), low + 4.5, { align: "center" });
     pdf.text(p.yLabel, L, top - 2.5); pdf.text(p.xLabel, x1, low + 9, { align: "right" });
-    p.series.forEach((s, n) => { pdf.setDrawColor(LINES[n]).setLineWidth(0.5); const k = Math.max(1, Math.floor(p.x.length / 300)), pts = p.x.map((v, i) => [px(v), py(s.y[i])]).filter((_, i) => i % k === 0 || i === p.x.length - 1); pdf.lines(pts.slice(1).map((q, i) => [q[0] - pts[i][0], q[1] - pts[i][1]]), ...pts[0]); });
+    p.series.forEach((s, n) => { pdf.setDrawColor(LINES[n]).setLineWidth(0.5); const k = Math.max(1, Math.floor(p.x.length / 300)), pts = p.x.map((v, i) => [px(v), s.y[i] === null ? null : py(s.y[i])]).filter((q, i) => q[1] !== null && (i % k === 0 || i === p.x.length - 1)); pdf.lines(pts.slice(1).map((q, i) => [q[0] - pts[i][0], q[1] - pts[i][1]]), ...pts[0]); });
     y = low + 13;
     if (p.series.length > 1) { let x = L; p.series.forEach((s, n) => { type(8.5, false); const w = pdf.getTextWidth(s.name) + 9; if (x + w > L + W) { x = L; y += 5; } pdf.setFillColor(LINES[n]).circle(x + 1.5, y - 1, 1.1, "F"); pdf.text(s.name, x + 4, y); x += w; }); y += 5; }
   }
   if (of("step").length) { head("Main calculation steps"); grid(["Step", "Method", "Value"], of("step").map((s) => [s.name, s.formula, `${show(s.value)} ${s.unit}`]), [58, 72, 44]); }
-  for (const t of of("table")) { room(Math.min(130, 24 + t.rows.length * 6.6)); y += 3; para(t.title, { size: 11, bold: true }); grid(t.columns, t.rows, fit(t.columns, t.rows)); }
+  for (const t of of("table")) { room(Math.min(130, 24 + t.rows.length * 6.6)); y += 3; para(t.title, { size: 11, bold: true });
+    for (let from = 2; from < t.columns.length || from === 2; from += 7) {  // A wide table goes on below, with its first two columns again.
+      const wide = t.columns.length > 10, part = (r) => (wide ? [r[0], r[1], ...r.slice(from, from + 7)] : r);
+      grid(part(t.columns), t.rows.map(part), fit(part(t.columns), t.rows.map(part)));
+      if (!wide) break;
+    }
+  }
   if (design.used.length) { head("Software used"); para(design.used.map((u) => `${u.name} ${u.version}`.trim()).join(", ")); }
   for (const s of of("sheet")) { pdf.addPage("a4", "landscape"); drawSheet(pdf, s, 297 / 420, 0, 0); }
   const pages = pdf.getNumberOfPages();

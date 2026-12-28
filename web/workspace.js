@@ -2,8 +2,9 @@
 import { el } from "./app.js";
 import { assumptions, checks, draw, show, snap, steps, tiles } from "./views.js";
 
-const TABS = [["drawing", "Design"], ["model", "Simulation"], ["results", "Results"], ["steps", "Calculations"]];
+const TABS = [["drawing", "Design"], ["model", "Simulation"], ["balance", "Balances"], ["equipment", "Equipment"], ["results", "Results"], ["steps", "Calculations"]];
 const WHERE = { sheet: "drawing", sketch: "drawing", mesh: "model", plot: "model", heatmap: "model", step: "steps", table: "steps" };
+const home = (s) => s.tab ?? WHERE[s.kind];  // A table can say where it belongs.
 
 // The programs that simulate. The others are libraries of material and fluid data, or make shapes.
 const SIMULATES = ["CalculiX", "OpenFOAM", "ngspice", "EPANET", "Cantera", "DWSIM"];
@@ -127,7 +128,7 @@ export function workspace(root, { change, back, save, project, say }) {
     effect.hidden = !e;
     if (!e) return;
     const line = (c) => el("span", {}, `${c.name} `, el("s", { textContent: show(c.from) }), " ", el("b", { textContent: `${show(c.to)} ${c.unit}`.trim() }));
-    const seen = TABS.filter(([n]) => n === "results" || now().show.some((s) => WHERE[s.kind] === n)).map(([, label]) => label.toLowerCase());
+    const seen = TABS.filter(([n]) => n === "results" || now().show.some((s) => home(s) === n)).map(([, label]) => label.toLowerCase());
     effect.append(el("div", {}, el("p", {}, e.changed.length ? el("strong", { textContent: by === "you" ? "You changed" : "UEI changed" }) : el("strong", { textContent: "UEI changed the design" }), ...e.changed.slice(0, 4).map(line)),
       el("p", {}, `Worked out again: ${seen.join(", ")} and downloads.`, ...e.results.slice(0, 4).map(line)),
       e.failed.length ? el("p", { className: "bad", textContent: `Fails now: ${e.failed.join(", ")}` }) : null),
@@ -140,7 +141,7 @@ export function workspace(root, { change, back, save, project, say }) {
     menu.lastChild.replaceChildren(
       run("Report", "PDF with results, checks and drawings", async () => (await import("./report.js")).report(v, about())),
       ...(of("sheet").length ? [run("Drawings", "PDF, A3", async () => (await import("./report.js")).drawings(v, about()))] : []),
-      ...v.files.map((f) => run(f.name, { dxf: "Drawing for CAD programs", inp: "CalculiX input", cir: "ngspice circuit", zip: "OpenFOAM case" }[f.name.split(".").pop()] ?? "File", () => save(f))),
+      ...v.files.map((f) => run(f.name, /_DXF\.zip$/.test(f.name) ? "Drawings for CAD programs" : { dxf: "Drawing for CAD programs", inp: "CalculiX input", cir: "ngspice circuit", zip: "OpenFOAM case" }[f.name.split(".").pop()] ?? "File", () => save(f))),
       run("Results table", "CSV for Excel", () => {
         const cell = (c) => (typeof c === "string" && /[",\n]/.test(c) ? `"${c.replaceAll('"', '""')}"` : c), lines = [["Inputs"], ...v.inputs.map((i) => [i.name, i.value, i.unit]), [], ["Results"], ...of("result").map((r) => [r.name, r.value, r.unit]), ...of("table").flatMap((t) => [[], [t.title], t.columns, ...t.rows])];
         save({ name: `${v.title.replace(/[^\p{L}\p{N}]+/gu, "_")}.csv`, data: btoa(String.fromCharCode(...new TextEncoder().encode(`\ufeff${lines.map((l) => l.map(cell).join(",")).join("\n")}`))) });
@@ -150,14 +151,21 @@ export function workspace(root, { change, back, save, project, say }) {
   // Says plainly which software simulated this, and gives its own file, so that an engineer can open it there.
   function simulated(v) {
     const ran = v.used.filter((u) => SIMULATES.includes(u.name)).map((u) => `${u.name} ${u.version}`.trim());
-    const own = v.files.filter((f) => /\.(inp|cir|net|zip|dwxmz)$/i.test(f.name));
+    const own = v.files.filter((f) => /\.(inp|cir|net|zip|dwxmz)$/i.test(f.name) && !/_DXF\.zip$/.test(f.name));
     return el("div", { className: `ran${ran.length ? "" : " own"}` },
       el("p", {}, ran.length ? "UEI ran " : "Simulated with UEI's own calculation. ", ran.length ? el("b", { textContent: ran.join(" and ") }) : "", ran.length ? " for this design. It runs again each time you change a value." : "No separate simulation software was used."),
       ...(ran.length ? own.map((f) => el("button", { type: "button", textContent: f.name, title: "Download the file the software used", onclick: () => save(f) })) : []));
   }
 
+  // Several drawings or tables under each other get a row of names to jump with.
+  function pages(items) {
+    const drawn = items.map((i) => draw(i, hand)), names = items.map((i) => i.title.split(", ").at(i.kind === "sheet" ? -1 : 0).replace(/^./, (c) => c.toUpperCase()));
+    if (items.length < 3) return drawn;
+    return [el("div", { className: "jump" }, ...names.map((n, k) => el("button", { type: "button", textContent: n, onclick: () => drawn[k].scrollIntoView({ behavior: "smooth", block: "start" }) }))), ...drawn];
+  }
+
   function paint() {
-    const v = now(), before = versions[at - 1], items = v.show.filter((s) => WHERE[s.kind] === tab), list = of("check"), failed = list.filter((c) => !c.passed).length;
+    const v = now(), before = versions[at - 1], items = v.show.filter((s) => home(s) === tab), list = of("check"), failed = list.filter((c) => !c.passed).length;
     closeSpot();
     title.textContent = v.title;
     chips.replaceChildren(...fields.map((f) => el("b", { textContent: f })), ...v.used.map((u) => el("span", { textContent: `${u.name} ${u.version}`.trim() })));
@@ -166,11 +174,13 @@ export function workspace(root, { change, back, save, project, say }) {
     older.disabled = at <= 0; newer.disabled = at >= versions.length - 1;
     verdict.className = `verdict${failed || !list.length ? " bad" : ""}`;
     verdict.textContent = failed ? `${failed} of ${list.length} checks failed` : list.length ? (list.length > 1 ? `All ${list.length} checks passed` : "The check passed") : "Not checked";
-    const has = (name) => name === "results" || v.show.some((s) => WHERE[s.kind] === name);
+    const has = (name) => name === "results" || v.show.some((s) => home(s) === name);
     if (!has(tab)) { tab = TABS.find(([n]) => has(n))[0]; return paint(); }
     tabs.replaceChildren(...TABS.filter(([n]) => has(n)).map(([n, label]) => el("button", { type: "button", role: "tab", ariaSelected: String(n === tab), textContent: label, onclick: () => choose(n) })));
+    const chosen = tabs.querySelector("[aria-selected=true]");
+    tabs.scrollLeft = chosen.offsetLeft - tabs.offsetLeft - (tabs.clientWidth - chosen.offsetWidth) / 2;
     const old = Object.fromEntries((before ? of("result", before) : []).map((r) => [r.name, r.value]));
-    main.replaceChildren(...(tab === "results" ? [tiles(of("result"), old), list.length ? checks(list) : "", ...items.map((i) => draw(i))] : tab === "steps" ? [of("step").length ? steps(of("step")) : "", ...of("table").map((t) => draw(t)), of("assume").length ? assumptions(of("assume")) : "", el("details", { className: "code" }, el("summary", { textContent: "See what the AI wrote" }), el("pre", { textContent: v.code }))] : [tab === "model" ? simulated(v) : "", ...items.map((i) => draw(i, hand))]));
+    main.replaceChildren(...(tab === "results" ? [tiles(of("result"), old), list.length ? checks(list) : "", ...items.map((i) => draw(i))] : tab === "steps" ? [of("step").length ? steps(of("step")) : "", ...items.filter((s) => s.kind === "table").map((t) => draw(t)), of("assume").length ? assumptions(of("assume")) : "", el("details", { className: "code" }, el("summary", { textContent: "See what the AI wrote" }), el("pre", { textContent: v.code }))] : [tab === "model" ? simulated(v) : "", ...pages(items)]));
     inputs();
     downloads();
   }

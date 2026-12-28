@@ -586,6 +586,11 @@ def carry_out(chat, name, given, tools, say):
             done["summary"] += "\nWarning: this design has no uei.input, so the person cannot change anything. Add inputs."
         if done["ok"] and not any(i["kind"] in ("sheet", "mesh") for i in done["show"]):
             done["summary"] += "\nWarning: this design has no drawing and no 3D model. Add one."
+        kinds, script = {i["kind"] for i in done["show"]}, code or ""
+        if done["ok"] and "flowsheet(" in script and "Plant(" not in script and "epanet(" not in script:
+            done["summary"] += "\nThe design is not finished: a process plant needs its full simulation, material and energy balances, equipment list and P&IDs. Rebuild it with uei.Plant, p.report(), p.drawing() and p.show(), and call design again now."
+        elif done["ok"] and not kinds & {"mesh", "plot", "heatmap"}:
+            done["summary"] += "\nThe design is not finished: the person sees no simulation. Show what was simulated over the object, over time or over a range with uei.mesh, uei.heatmap or uei.plot, and call design again now."
     elif name == "dwsim" and len(tools) > len(TOOLS):
         steps = json.loads(given["steps"]) if isinstance(given["steps"], str) else given["steps"]
         say(kind="run", title=title, code=json.dumps(steps, indent=1, ensure_ascii=False))

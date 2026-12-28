@@ -62,16 +62,18 @@ def assume(text):
     _add({"kind": "assume", "text": _short(text, 600)})
 
 
-def plot(title, x, series, x_label="", y_label=""):
+def plot(title, x, series, x_label="", y_label="", marks=None):
+    """marks: names to write along the x axis instead of the numbers. A series may have gaps (nan)."""
     xs = _list(x, "plot x")
     _need(isinstance(series, dict) and 1 <= len(series) <= 8, "plot series must be a dict with 1 to 8 named lists")
     pick = np.unique(np.linspace(0, len(xs) - 1, min(800, len(xs))).round().astype(int))
     lines = []
     for name, values in series.items():
-        ys = _list(values, f'plot series "{name}"')
+        ys = _list(values, f'plot series "{name}"', blank=True)
+        _need(sum(y is not None for y in ys) > 1, f'plot series "{name}" needs at least 2 finite numbers')
         _need(len(ys) == len(xs), f'plot series "{name}" has {len(ys)} values but x has {len(xs)}')
         lines.append({"name": _short(name), "y": [ys[i] for i in pick]})
-    _add({"kind": "plot", "title": _short(title), "x": [xs[i] for i in pick], "series": lines, "xLabel": _short(x_label), "yLabel": _short(y_label)})
+    _add({"kind": "plot", "title": _short(title), "x": [xs[i] for i in pick], "series": lines, "marks": [_short(marks[i], 24) for i in pick] if marks else None, "xLabel": _short(x_label), "yLabel": _short(y_label)})
 
 
 def heatmap(title, x, y, values=None, frames=None, times=None, unit="", x_label="", y_label="", time_label=""):
@@ -142,10 +144,11 @@ def step(name, formula, value, unit=""):
     _add({"kind": "step", "name": _short(name), "formula": _short(formula, 300), "value": value if isinstance(value, str) else _number(value, f'step "{name}"'), "unit": _short(unit)})
 
 
-def table(title, columns, rows):
+def table(title, columns, rows, tab=None):
+    """tab="balance" puts it with the material and energy balances, and tab="equipment" with the equipment lists."""
     clean = [[_number(v, f'table "{title}"') if isinstance(v, (int, float, np.number)) and not isinstance(v, bool) else _short(v) for v in r] for r in rows]
     _need(1 <= len(clean) <= 400 and all(len(r) == len(columns) for r in clean), "table needs 1 to 400 rows, each as long as the list of columns")
-    _add({"kind": "table", "title": _short(title), "columns": [_short(c) for c in columns], "rows": clean})
+    _add({"kind": "table", "title": _short(title), "columns": [_short(c) for c in columns], "rows": clean, "tab": tab})
 
 
 def input(name, value, unit="", low=None, high=None, group="Design", choices=None, key=None):
@@ -185,6 +188,11 @@ def Part(*args, **options):
 def lightest(*args, **options):
     from parts import lightest as go
     return go(*args, **options)
+
+
+def Plant(title, build, **settings):
+    from plants import Plant as P
+    return P(title, build, **settings)
 
 
 def shell_and_tube(**options):
@@ -572,7 +580,7 @@ def _describe():
     f = lambda v: v if isinstance(v, str) else f"{v:.6g}"
     span = lambda a: (lambda n: f"{f(min(n))} to {f(max(n))}")([v for v in a if v is not None])
     lines = []
-    for s in _show:
+    for s in sorted(_show, key=lambda s: (s["kind"] == "table") + (s.get("tab") == "equipment")):  # The long tables come last, in case they are cut.
         k = s["kind"]
         if k == "result":
             lines.append(f"Result: {s['name']} = {f(s['value'])} {s['unit']}")
@@ -581,7 +589,7 @@ def _describe():
         elif k == "assume":
             lines.append(f"Assumption: {s['text']}")
         elif k == "plot":
-            lines.append(f"Plot \"{s['title']}\": " + "; ".join(f"{l['name']} from {f(l['y'][0])} to {f(l['y'][-1])}, range {span(l['y'])}" for l in s["series"]))
+            lines.append(f"Plot \"{s['title']}\": " + "; ".join(f"{l['name']} from {f(y[0])} to {f(y[-1])}, range {span(y)}" for l in s["series"] for y in [[v for v in l["y"] if v is not None]]))
         elif k == "heatmap":
             lines.append(f"Heatmap \"{s['title']}\": {len(s['frames'])} frame(s), last frame range {span(s['frames'][-1])} {s['unit']}" if any(v is not None for v in s["frames"][-1]) else f"Heatmap \"{s['title']}\"")
         elif k == "mesh":
@@ -589,7 +597,7 @@ def _describe():
         elif k == "step":
             lines.append(f"Step: {s['name']} = {f(s['value'])} {s['unit']}")
         elif k == "table":
-            lines.append(f"Table \"{s['title']}\": " + " | ".join(s["columns"]) + "".join("\n  " + " | ".join(f(v) for v in r) for r in s["rows"][:25]))
+            lines.append(f"Table \"{s['title']}\": " + " | ".join(s["columns"]) + "".join("\n  " + " | ".join(f(v) for v in r) for r in s["rows"][:25 if s["tab"] != "equipment" else 12]))
         else:
             lines.append(f"{'Drawing' if k == 'sheet' else 'Sketch'} \"{s['title']}\"")
     if not any(s["kind"] == "check" for s in _show):

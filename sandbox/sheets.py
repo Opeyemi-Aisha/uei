@@ -90,7 +90,7 @@ class Sheet:
     def note(self, text):
         self.notes.append(uei._short(text, 150))
 
-    def done(self, name=None):
+    def done(self, name=None, keep=True):
         """Finish the drawing: add the frame and title block, show it and save a DXF."""
         ink, drawn = "outline", len(self.items)
         self.poly([(10, 10), (410, 10), (410, 287), (10, 287)], ink)
@@ -103,6 +103,8 @@ class Sheet:
         for i in self.items[drawn:]:
             i["x0"] = 1  # The frame, title block and notes are not part of the design.
         uei._add({"kind": "sheet", "title": self.title, "items": self.items, "views": self.views})
+        if not keep:
+            return self._dxf()
         uei._keep(f"{name or self.title}.dxf".replace(" ", "_"), self._dxf())
 
     def _dxf(self):

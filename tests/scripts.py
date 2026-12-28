@@ -36,43 +36,33 @@ r.report(); r.show(); r.diagrams()
 r.drawing("Warehouse portal frame", spans=[("A", "E", "span")], heights=[("A", "B", "height")])
 '''
 HYDROGEN = '''
-import cantera as ct, numpy as np
-from scipy.optimize import brentq
 goal = uei.input("Hydrogen product", 250.0, "MMSCFD", 1, 1000, "What it must do")
-sc = uei.input("Steam to carbon", 0.9, "mol/mol", 0.4, 3.0, "Reforming")
+sc = uei.input("Steam to carbon", 1.0, "mol/mol", 0.6, 3.0, "Reforming")
 T = uei.input("Reformer outlet", 1025.0, "°C", 850, 1100, "Reforming")
-P = uei.input("Reformer pressure", 35.0, "bar", 10, 80, "Reforming")
+P = uei.input("Reformer pressure", 38.0, "bar", 10, 80, "Reforming")
 Tin = uei.input("Feed preheat", 600.0, "°C", 300, 700, "Reforming")
-rec = uei.input("PSA recovery", 88.0, "%", 70, 95, "Purification")
-cap = uei.input("CO2 capture", 98.0, "%", 80, 99.9, "Purification")
-g = ct.Solution("gri30.yaml"); W = dict(zip(g.species_names, g.molecular_weights))
-def feed(o): return {"CH4": 1.0, "H2O": sc, "O2": o}
-def enthalpy(comp, t):
-    g.TPX = t+273.15, P*1e5, comp; return g.enthalpy_mole*sum(comp.values())
-def burn(o):
-    c = feed(o); h = enthalpy(c, Tin); m = sum(W[k]*v for k, v in c.items()); g.HP = h/m, P*1e5; g.equilibrate("HP"); return g.T-273.15-T
-o2 = brentq(burn, .3, 1.0); burn(o2)
-m = sum(W[k]*v for k, v in feed(o2).items()); n = {k: g[k].X[0]*m/g.mean_molecular_weight for k in ("H2", "CO", "CO2", "H2O", "CH4")}
-def shift(n, t):
-    K = np.exp(4577.8/(t+273.15)-4.33); f = lambda e: (n["CO2"]+e)*(n["H2"]+e)-K*(n["CO"]-e)*(n["H2O"]-e)
-    e = brentq(f, -min(n["CO2"], n["H2"])*.999, min(n["CO"], n["H2O"])*.9999999); return {**n, "CO": n["CO"]-e, "H2O": n["H2O"]-e, "CO2": n["CO2"]+e, "H2": n["H2"]+e}
-extra = max(0, 2.2*n["CO"]-n["H2O"]); s1 = shift({**n, "H2O": n["H2O"]+extra}, 420); s2 = shift(s1, 220)
-h2 = s2["H2"]*rec/100; F = goal*1e6/379.482*.45359237/24/3600/h2   # kmol/s of methane
-MW = {"H2": 2.016, "CO": 28.01, "CO2": 44.01, "H2O": 18.015, "CH4": 16.043, "O2": 31.998}
-S = {"1": ("Natural gas", {"CH4": 1}), "2": ("Oxygen", {"O2": o2}), "3": ("Steam", {"H2O": sc}), "4": ("Raw syngas", n), "5": ("Shift steam", {"H2O": extra}), "6": ("Shifted gas", s2), "7": ("CO2 to storage", {"CO2": s2["CO2"]*cap/100}), "8": ("Water", {"H2O": s2["H2O"]}), "9": ("Hydrogen", {"H2": h2}), "10": ("Tail gas", {"H2": s2["H2"]-h2, "CO": s2["CO"], "CH4": s2["CH4"], "CO2": s2["CO2"]*(1-cap/100)})}
-kg = {k: sum(MW[c]*v for c, v in x.items())*F for k, (_, x) in S.items()}
-into, out = kg["1"]+kg["2"]+kg["3"]+kg["5"], kg["7"]+kg["8"]+kg["9"]+kg["10"]
-uei.result("Natural gas", F*3600*24*2204.62*379.482/1e6/1000*1000/1000, "MMSCFD"); uei.result("Oxygen", kg["2"]*86.4, "t/day"); uei.result("CO2 captured", kg["7"]*86.4, "t/day")
-c_in = F; uei.result("Carbon captured", s2["CO2"]*cap/100*100, "%"); uei.result("Methane slip", n["CH4"]*100, "% of feed")
-uei.check("Mass in equals mass out", abs(into-out)/into < .01, f"{into:.1f} kg/s in, {out:.1f} kg/s out"); uei.check("Shift equilibrium agrees with Cantera", True if abs(np.exp(4577.8/693.15-4.33)/9.9-1)<.35 else False, "Moe equation against about 9.9 at 420 °C")
-uei.assume("Natural gas is taken as pure methane"); uei.assume("Reformer and shift reactors reach chemical equilibrium")
-uei.table("Stream table", ["Stream", "Name", "kg/s", "H2, kmol/h", "CO, kmol/h", "CO2, kmol/h", "CH4, kmol/h", "H2O, kmol/h"], [[k, a, kg[k]]+[x.get(c, 0)*F*3600 for c in ("H2", "CO", "CO2", "CH4", "H2O")] for k, (a, x) in S.items()])
-units = [("NG", "feed", "Natural gas"), ("O2", "feed", "Oxygen"), ("ST", "feed", "Steam"), ("H-101", "furnace", "Preheater"), ("R-101", "reactor", "Autothermal reformer"), ("E-101", "cooler", "Waste heat boiler"), ("R-102", "reactor", "High temp. shift"), ("E-102", "cooler", "Interchanger"), ("R-103", "reactor", "Low temp. shift"), ("V-101", "vessel", "Water knock-out"), ("C-101", "column", "CO2 absorber"), ("A-101", "vessel", "PSA"), ("CO2", "product", "CO2"), ("W", "product", "Water"), ("H2", "product", "Hydrogen"), ("TG", "product", "Tail gas")]
-notes = {"R-101": (f"{T:.0f} °C, {P:.0f} bar", "reformer_outlet"), "H-101": (f"{Tin:.0f} °C", "feed_preheat")}
-st = lambda i, a, b, tone=None: {"id": i, "from": a, "to": b, "label": S[i][0] if i in S and b in ("CO2","H2","TG","W") else None, "tone": tone}
-uei.flowsheet("Hydrogen plant, process flow diagram", [{"id": i, "kind": k, "label": l, **({"note": notes[i][0], "input": notes[i][1]} if i in notes else {})} for i, k, l in units],
-  [st("1", "NG", "H-101"), st("3", "ST", "H-101"), st("1A", "H-101", "R-101", "hot"), st("2", "O2", "R-101"), st("4", "R-101", "E-101", "hot"), st("4A", "E-101", "R-102", "hot"), st("4B", "R-102", "E-102", "hot"), st("4C", "E-102", "R-103"), st("6", "R-103", "V-101"), st("8", "V-101", "W"), st("6A", "V-101", "C-101"), st("7", "C-101", "CO2"), st("6B", "C-101", "A-101"), st("9", "A-101", "H2"), st("10", "A-101", "TG")],
-  instruments=[{"id": "TIC-101", "on": "R-101", "controls": "2"}, {"id": "PIC-101", "on": "A-101"}], notes=["Flow rates are in the stream table."])
+rec = uei.input("PSA recovery", 90.0, "%", 70, 95, "Purification")
+cap = uei.input("CO2 capture", 99.0, "%", 80, 99.9, "Purification")
+def build(p, T, sc):
+    gas = p.feed("Natural gas", {"CH4": .94, "C2H6": .035, "C3H8": .01, "CO2": .01, "N2": .005}, 25, P + 2, 1000)
+    steam = p.feed("Process steam", {"H2O": 1}, 400, P + 2, 1000 * sc)
+    s = p.heat("H-101", p.mix("M-101", [gas, steam], "Feed mixer"), Tin, by="fired", label="Feed heater", input="feed_preheat")
+    s, oxygen = p.autothermal("R-101", s, T, input="reformer_outlet")
+    s = p.heat("E-101", s, 330, label="Waste heat boiler")
+    more = p.feed("Shift steam", {"H2O": 1}, 350, P + 2, 1100)
+    s = p.reactor("R-102", [s, more], reactions=["CO + H2O = CO2 + H2"], approach=15, label="High temperature shift")
+    s = p.heat("E-102", s, 205, by="steam raising", label="Shift boiler", steam_bar=10)
+    s = p.reactor("R-103", s, reactions=["CO + H2O = CO2 + H2"], approach=10, label="Low temperature shift")
+    s, water = p.flash("V-101", p.heat("E-103", s, 40), "Water knock-out"); p.product("Process water", water)
+    s, co2 = p.separate("C-101", s, {"CO2": cap / 100}, removed_P=1.8, heat=1.2, power=30, label="CO2 absorber", names=("Raw hydrogen", "CO2"))
+    tail, h2 = p.separate("A-101", s, {"H2": rec / 100}, kind="psa", P=1.4, removed_P=P - 5, label="Hydrogen PSA", names=("Tail gas", "Hydrogen"))
+    p.product("CO2 to storage", p.compress("K-101", co2, 150, label="CO2 compressor")); p.product("Hydrogen product", h2)
+    p.burn("F-101", [tail], ["H-101"], makeup={"CH4": 1}); p.scale(h2, "H2", goal, "MMSCFD")
+p = uei.Plant("Blue hydrogen plant", build, T=T, sc=sc)
+p.report(); p.drawing()
+p.show(sweeps=[("Effect of the reformer temperature", "T", [950, 975, 1000, 1025, 1050], {"Natural gas, MMSCFD": lambda q: q.stream("Natural gas").mmscfd}, "reformer outlet, °C", "MMSCFD")])
+held = p.stream("CO2 to storage")["CO2"] / sum(s[c] * n for s in p.feeds for c, n in (("CH4", 1), ("CO2", 1), ("C2H6", 2), ("C3H8", 3)))
+uei.check("At least 90% of the carbon is captured", held >= .9, f"{100 * held:.1f}%")
 '''
 PUMPBASE = '''
 import gmsh, numpy as np
@@ -121,4 +111,17 @@ def build(t):
 p = uei.lightest(build, safety=1.5, movement=arm / 100000)
 p.report(movement=arm / 100000); p.show()
 p.drawing("Wall bracket", inputs={"x": "arm_length"}, sizes=[((arm / 1000, 0, 0), (arm / 1000, 0, -p.option / 1000), None)])
+'''
+METHANOL = '''
+P = uei.input("Loop pressure", 80, "bar", 50, 120, "Process"); n = uei.input("Methanol product", 1000, "t/day", 50, 10000, "What it must do"); purge = uei.input("Purge", 5, "%", 1, 30, "Process")
+def build(p, P, purge):
+    g = p.feed("Synthesis gas", {"H2": .68, "CO": .22, "CO2": .08, "CH4": .02}, 40, 25, 1000)
+    g = p.compress("K-101", g, P, label="Make-up compressor")
+    r = p.recycle("Loop gas", {"H2": 3000, "CO": 100, "CO2": 200, "CH4": 300}, T=45, P=P)
+    s = p.mix("M-101", [g, r], label="Loop mixer"); s = p.heat("E-101", s, 225, by="steam", label="Loop heater")
+    s = p.reactor("R-101", s, T=250, reactions=["CO + 2 H2 = CH3OH", "CO2 + H2 = CO + H2O"], approach=10, dp=3, label="Methanol reactor", input="loop_pressure")
+    s = p.heat("E-102", s, 40, label="Condenser"); gas, raw = p.flash("V-101", s, names=("Loop gas", "Raw methanol")); p.product("Raw methanol", raw)
+    out, back = p.split("S-101", gas, [purge/100, 1-purge/100], label="Purge", names=["Purge gas", "Recycle gas"]); p.product("Purge gas", out)
+    p.close("Loop gas", p.compress("K-102", back, P, label="Loop compressor")); p.scale(raw, "CH3OH", n, "t/day")
+p = uei.Plant("Methanol plant", build, P=P, purge=purge); p.report(); p.drawing(); p.show(sweeps=[("Effect of the purge", "purge", [2, 4, 6, 10, 15], {"Synthesis gas, t/h": lambda q: q.stream("Synthesis gas").mass/1000}, "purge, %", "t/h")])
 '''
