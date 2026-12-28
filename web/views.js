@@ -324,7 +324,7 @@ const FILLS = { mint: "#c4f2d1", sky: "#cfe5ff", butter: "#fff0b3", peach: "#ffd
 export function look(item) { const [color, width] = LAYERS[item.l] ?? LAYERS.outline; return { color, width, fill: item.f === "ink" ? color : FILLS[item.f] ?? null }; }
 
 /** Round a dragged value to a step a person would choose, and keep it within its limits. */
-function snap(value, input, start) {
+export function snap(value, input, start) {
   if (input?.choices) { const numbers = input.choices.filter((c) => typeof c === "number"); if (numbers.length) return numbers.reduce((a, b) => (Math.abs(b - value) < Math.abs(a - value) ? b : a)); }
   const size = Math.abs(start) || 1, ten = 10 ** Math.floor(Math.log10(size)), step = size / ten >= 5 ? ten / 10 : size / ten >= 2 ? ten / 20 : ten / 50, round = Number((Math.round(value / step) * step).toPrecision(6));
   return Math.min(input?.high ?? Infinity, Math.max(input?.low ?? 0, round));

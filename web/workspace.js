@@ -1,6 +1,6 @@
 // The design side of the screen: drawings, the simulation, results, calculations, the values that can be changed, and downloads.
 import { el } from "./app.js";
-import { assumptions, checks, draw, show, steps, tiles } from "./views.js";
+import { assumptions, checks, draw, show, snap, steps, tiles } from "./views.js";
 
 const TABS = [["drawing", "Design"], ["model", "Simulation"], ["results", "Results"], ["steps", "Calculations"]];
 const WHERE = { sheet: "drawing", sketch: "drawing", mesh: "model", plot: "model", heatmap: "model", step: "steps", table: "steps" };
@@ -87,7 +87,12 @@ export function workspace(root, { change, back, save, project, say }) {
     const stem = item.i || item.n !== undefined ? "" : (item.part ?? "").toLowerCase().replace(/s$/, ""), kin = item.i || item.n !== undefined ? [] : [...new Set([...(what.links ?? []), ...(stem.length > 2 ? now().inputs.filter((i) => i.name.toLowerCase().includes(stem) || (stem.startsWith("load") && /load/i.test(i.group))).map((i) => i.key) : [])])].slice(0, 4);
     const known = (item.i ? [item.i] : item.o ?? kin).map(inputOf).filter(Boolean), loose = !known.length && item.n !== undefined;
     const ask = (words) => { closeSpot(); say(words, where); };
-    const parts = known.map((input) => field(input, true, item.g ? where : ""));
+    const mm = { mm: 1, cm: 10, m: 1000, in: 25.4, ft: 304.8 };
+    const parts = known.map((input) => {
+      if (wish === undefined) return field(input, true, item.g ? where : "");
+      const value = snap(wish * (mm[item.un] ?? 1) / (mm[input.unit] ?? mm[item.un] ?? 1), input, wish);
+      return el("button", { type: "button", className: "choice", textContent: `${input.name}: ${show(value)} ${input.unit}`.trim(), onclick: () => { closeSpot(); set(input.key, value); } });
+    });
     if (item.o && known.length) parts.unshift(el("p", { textContent: "Several values have this size. Which one?" }));
     if (loose) {
       const number = el("input", { type: "number", step: "any", min: 0, value: wish ?? item.n, ariaLabel: "New size" });

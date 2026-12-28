@@ -51,7 +51,7 @@ class Model(Quiet):
         elif "shorter" in words and not done: tool("design", title="Process water cooler", change="Tubes shortened to 2.44 m", values={"tube_length": 2.44})
         elif "four passes" in words and not done: tool("design", title="Process water cooler", change="Four tube passes", edits=[{"old": 'uei.input("Tube passes", 2,', "new": 'uei.input("Tube passes", 4,'}])
         elif "bad edit" in words and not done: tool("design", title="x", change="x", edits=[{"old": "not there", "new": "y"}])
-        elif "move this hole" in words and not done: tool("design", title="Wall bracket", change="Upper hole moved up", edits=[{"old": "(-.4 * h, -.8 * h)", "new": "(-.33 * h, -.8 * h)"}])
+        elif "move this hole" in words and not done: tool("design", title="Move hole", change="Upper hole moved up", edits=[{"old": "(-.4 * h, -.8 * h)", "new": "(-.33 * h, -.8 * h)"}])
         elif "secret" in words and not done: tool("run", title="Look", code="import os\nprint(open(f'/proc/{os.getppid()}/environ').read())")
         elif d and not done: tool("plan", disciplines=d[2], steps=d[3])
         elif d and len(done) == 1:
@@ -120,7 +120,7 @@ if __name__ == "__main__":
         _, e = ask("change the load to 3 kN and the width to 80 mm", chat); assert kinds(e) == ["design", "answer"] and len(seen) == before and "80" in sizes(e[0]) and len(e[0]["effect"]["changed"]) == 2
         e = edit(chat, {"plate_thickness": 12}); assert e[0]["effect"]["failed"] == ["Strong enough", "Stiff enough"] and "12" in sizes(e[0]) and not passed(e[0]), e[0]["effect"]
         _, e = follow(*call("/api/chat", {"text": "move this hole up", "spot": 'drawing "Wall bracket"; view "Side"', "chat": chat})); m = [x for x in seen[-1][1]["messages"] if x["role"] == "user"][-1]["content"]
-        assert 'view "Side"' in m and next(x for x in e if x["kind"] == "design")["effect"]["changed"] == [] and next(x for x in e if x["kind"] == "design")["version"] == 5, kinds(e)
+        assert 'view "Side"' in m and next(x for x in e if x["kind"] == "design")["effect"]["changed"] == [] and next(x for x in e if x["kind"] == "design")["version"] == 5 and next(x for x in e if x["kind"] == "design")["title"] == "Wall bracket", kinds(e)
         assert call("/api/chat", {"text": "x", "spot": 5})[0] == 400
         # Asking, other fields, and safety
         _, e = ask("unsure cooler"); assert kinds(e) == ["ask"] and e[0]["questions"][1]["options"] == ["Low cost", "Small size"]

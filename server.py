@@ -576,6 +576,8 @@ def carry_out(chat, name, given, tools, say):
                 code = code.replace(e["old"], e["new"])
         say(kind="run", title=title, code=code)
         chat["status"] = "Calculating the design"
+        if now and not given.get("code"):
+            title = now["title"]  # A change does not rename the design.
         done = make_design(chat, title, str(given.get("change") or "")[:200], code, values, "UEI")
         bad = [i["name"] for i in done["show"] if i["kind"] == "check" and not i["passed"]]
         if done["ok"] and bad:
