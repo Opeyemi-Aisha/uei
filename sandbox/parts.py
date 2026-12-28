@@ -329,9 +329,15 @@ HELD,1,3
         s.done()
 
 
-def lightest(options, build, safety=1.5, movement=None):
+PLATES = (3, 4, 5, 6, 8, 10, 12, 15, 16, 18, 20, 22, 25, 30, 35, 40, 50, 60)  # Usual steel plate thicknesses in mm.
+
+
+def lightest(build, options=PLATES, safety=1.5, movement=None):
     """The first option that is safe, from a list that goes from weakest to strongest. build(option) gives a Part with its loads.
+    Left out, options are the usual plate thicknesses in mm.
     It halves the list each time, so a long list needs only a few simulations."""
+    if callable(options):  # Designs saved earlier give the list first.
+        build, options = options, build
     options, done = list(options), {}
     uei._need(options, "give at least one option")
 
