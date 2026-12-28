@@ -27,10 +27,37 @@ function drawSheet(pdf, { items }, k, x0 = 0, y0 = 0) {
   pdf.setLineDashPattern([], 0);
 }
 
-export async function drawings(design, about) {
+/** Lists that belong to the drawings, on A3 pages after them. */
+function lists(pdf, tables, about) {
+  const L = 20, W = 380, END = 278;
+  let y = END + 1;
+  const page = () => { pdf.addPage("a3", "landscape"); y = 20; pdf.setFont("R", "normal").setFontSize(9).setTextColor(SOFT).text(`${about.title}. Preliminary design by UEI. Not for construction.`, L, 288); };
+  for (const t of tables) {
+    const size = (bold) => pdf.setFont("R", bold ? "bold" : "normal").setFontSize(10).setTextColor(INK);
+    size(true);
+    const need = t.columns.map((c, i) => Math.min(130, Math.max(...[c, ...t.rows.map((r) => r[i])].map((v) => pdf.getTextWidth(show(v)))) + 8)), k = W / need.reduce((a, b) => a + b), wide = need.map((n) => n * k);
+    const row = (cells, bold) => {
+      size(bold);
+      const parts = cells.map((c, i) => pdf.splitTextToSize(show(c), wide[i] - 5)), h = Math.max(...parts.map((p) => p.length)) * 4.8 + 3;
+      if (!bold && y + h > END) { page(); row(t.columns, true); size(false); }
+      if (bold) pdf.setFillColor(MINT).rect(L, y, W, h, "F");
+      let x = L;
+      parts.forEach((p, i) => { p.forEach((s, n) => pdf.text(s, x + 2, y + 5.2 + n * 4.8)); x += wide[i]; });
+      y += h;
+      pdf.setDrawColor("#d3ecdb").setLineWidth(0.2).line(L, y, L + W, y);
+    };
+    if (y + 40 > END) page(); else y += 14;
+    pdf.setFont("R", "bold").setFontSize(15).setTextColor(INK).text(t.title, L, y + 4);
+    y += 9; row(t.columns, true); t.rows.forEach((r) => row(r, false));
+  }
+}
+
+/** Drawings as an A3 PDF: all of them, or only the ones given, with the lists that belong to them. */
+export async function drawings(design, about, name = "drawings", sheets = design.show.filter((s) => s.kind === "sheet"), tables = []) {
   const pdf = await start("a3", "landscape");
-  design.show.filter((s) => s.kind === "sheet").forEach((s, n) => { if (n) pdf.addPage("a3", "landscape"); drawSheet(pdf, s, 1); });
-  pdf.save(`${file(about.title)}_drawings.pdf`);
+  sheets.forEach((s, n) => { if (n) pdf.addPage("a3", "landscape"); drawSheet(pdf, s, 1); });
+  lists(pdf, tables, about);
+  pdf.save(`${file(about.title)}_${name}.pdf`);
 }
 
 /** Draw a 3D view or a field off the screen and return it as a picture. */

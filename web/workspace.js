@@ -7,6 +7,7 @@ const WHERE = { sheet: "drawing", sketch: "drawing", mesh: "model", plot: "model
 const home = (s) => s.tab ?? WHERE[s.kind];  // A table can say where it belongs.
 
 // The programs that simulate. The others are libraries of material and fluid data, or make shapes.
+const PIPING_LISTS = ["Line list", "Instrument list", "Relief valves", "Safety trips"];
 const SIMULATES = ["CalculiX", "OpenFOAM", "ngspice", "EPANET", "Cantera", "DWSIM"];
 
 export function workspace(root, { change, back, save, project, say }) {
@@ -138,9 +139,12 @@ export function workspace(root, { change, back, save, project, say }) {
   function downloads() {
     const v = now(), run = (label, note, act) => el("button", { type: "button", onclick: async (e) => { const b = e.currentTarget; b.disabled = true; try { await act(); } catch (error) { console.error(error); said.textContent = "That file could not be made. Please try again."; said.hidden = false; } b.disabled = false; menu.open = false; } }, el("b", { textContent: label }), el("span", { textContent: note }));
     const about = () => ({ title: v.title, version: v.version, fields, ...project() });
+    const piping = of("sheet").filter((s) => /P&ID/.test(s.title)), flows = of("sheet").filter((s) => /flow diagram/i.test(s.title)), pdf = (...which) => async () => (await import("./report.js")).drawings(v, about(), ...which);
     menu.lastChild.replaceChildren(
       run("Report", "PDF with results, checks and drawings", async () => (await import("./report.js")).report(v, about())),
-      ...(of("sheet").length ? [run("Drawings", "PDF, A3", async () => (await import("./report.js")).drawings(v, about()))] : []),
+      ...(piping.length ? [run("P&ID", `PDF, A3, ${piping.length} sheets with the line, instrument and safety lists`, pdf("PID", piping, of("table").filter((t) => PIPING_LISTS.includes(t.title))))] : []),
+      ...(piping.length && flows.length ? [run("Flow diagram", "PDF, A3", pdf("flow_diagram", flows))] : []),
+      ...(of("sheet").length ? [run(piping.length ? "All drawings" : "Drawings", "PDF, A3", pdf("drawings"))] : []),
       ...v.files.map((f) => run(f.name, /_DXF\.zip$/.test(f.name) ? "Drawings for CAD programs" : { dxf: "Drawing for CAD programs", inp: "CalculiX input", cir: "ngspice circuit", zip: "OpenFOAM case" }[f.name.split(".").pop()] ?? "File", () => save(f))),
       run("Results table", "CSV for Excel", () => {
         const cell = (c) => (typeof c === "string" && /[",\n]/.test(c) ? `"${c.replaceAll('"', '""')}"` : c), lines = [["Inputs"], ...v.inputs.map((i) => [i.name, i.value, i.unit]), [], ["Results"], ...of("result").map((r) => [r.name, r.value, r.unit]), ...of("table").flatMap((t) => [[], [t.title], t.columns, ...t.rows])];
