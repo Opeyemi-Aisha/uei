@@ -484,10 +484,10 @@ class FrameResult:
             side = lambda gap: (math.sin(math.radians(lean)) * gap, -math.cos(math.radians(lean)) * gap)
             if level:
                 dx, dy = side(half * v.scale + 5.4)
-                v.text(mid[0], mid[2], f"{n}, {m['section'].name}" if len(f.members) < 9 else m["section"].name, size=2.4, dx=dx, dy=dy, anchor="middle", turn=lean)
+                v.text(mid[0], mid[2], f"{n}, {m['section'].name}" if len(f.members) < 9 else m["section"].name, size=2.4, dx=dx, dy=dy, anchor="middle", turn=lean, part=n)
             else:
                 for k, words in enumerate((n, m["section"].name) if len(f.members) < 9 else (m["section"].name,)):
-                    v.text(mid[0], mid[2], words, size=2.4, dx=-out * (2.5 + half * v.scale), dy=1 - 5.4 * k, anchor="start" if out < 0 else "end")
+                    v.text(mid[0], mid[2], words, size=2.4, dx=-out * (2.5 + half * v.scale), dy=1 - 5.4 * k, anchor="start" if out < 0 else "end", part=n)
         for k, n, load, case in f.loads:
             if k == "member" and np.abs(load).max() > 0:
                 m = f.members[n]
@@ -496,22 +496,22 @@ class FrameResult:
                 far = 0.07 * big + (0.05 * big if case == "permanent" else 0)
                 if case != "permanent" or not any(o[1] == n and o[3] != "permanent" for o in f.loads):
                     top = [p - d * (far + m["section"].h / 2) for p in (a, b)]
-                    v.line(top[0][0], top[0][2], top[1][0], top[1][2], layer="hot")
+                    v.line(top[0][0], top[0][2], top[1][0], top[1][2], layer="hot", part=f"load on {n}")
                     for t in np.linspace(0, 1, 9):
                         p = a + (b - a) * t
-                        v.arrow(*(p - d * (far + m["section"].h / 2))[[0, 2]], *(p - d * m["section"].h / 2)[[0, 2]], layer="hot", head=1.6)
+                        v.arrow(*(p - d * (far + m["section"].h / 2))[[0, 2]], *(p - d * m["section"].h / 2)[[0, 2]], layer="hot", head=1.6, part=f"load on {n}")
                     c = (top[0] + top[1]) / 2
                     total = [f"{o[3]} {np.linalg.norm(o[2]) / 1000:.3g}" for o in f.loads if o[0] == "member" and o[1] == n]
                     slope = math.degrees(math.atan2((b - a)[2], (b - a)[0]))
                     if abs(d[2]) > 0.5:
-                        v.text(c[0], c[2], " + ".join(total) + " kN/m", size=2.3, dx=-math.sin(math.radians(slope)) * 2, dy=math.cos(math.radians(slope)) * 2, anchor="middle", layer="hot", turn=slope if abs(slope) < 80 else 0)
+                        v.text(c[0], c[2], " + ".join(total) + " kN/m", size=2.3, dx=-math.sin(math.radians(slope)) * 2, dy=math.cos(math.radians(slope)) * 2, anchor="middle", layer="hot", turn=slope if abs(slope) < 80 else 0, part=f"load on {n}")
                     else:
-                        v.text(c[0], c[2], " + ".join(total) + " kN/m", size=2.3, dx=-2 * np.sign(d[0]), anchor="middle", layer="hot", turn=90)
+                        v.text(c[0], c[2], " + ".join(total) + " kN/m", size=2.3, dx=-2 * np.sign(d[0]), anchor="middle", layer="hot", turn=90, part=f"load on {n}")
             elif k == "node":
                 p, d = f.nodes[n], load / max(np.linalg.norm(load), 1e-9)
                 q = p - d * 0.12 * big
-                v.arrow(q[0], q[2], p[0], p[2], layer="hot")
-                v.text(q[0], q[2], f"{np.linalg.norm(load) / 1000:.3g} kN", size=2.3, dy=1.5 if d[2] < -.5 else 3, anchor="middle", layer="hot")
+                v.arrow(q[0], q[2], p[0], p[2], layer="hot", part=f"load on {n}")
+                v.text(q[0], q[2], f"{np.linalg.norm(load) / 1000:.3g} kN", size=2.3, dy=1.5 if d[2] < -.5 else 3, anchor="middle", layer="hot", part=f"load on {n}")
         for n, kind in f.supports.items():
             v.support(f.nodes[n][0], f.nodes[n][2], kind)
         for a, b, key in spans:

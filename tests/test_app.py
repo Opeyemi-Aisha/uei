@@ -21,6 +21,7 @@ seen, limited = [], [0]
 DESIGNS = {"cool": ("Process water cooler", scripts.COOLER, ["Process", "Mechanical"], ["Work out the heat to move", "Size the exchanger", "Check it with a second method", "Draw it"], "The cooler is a **387 mm shell with 192 tubes**. It moves 1.5 MW with 24% spare area.\n\nTry longer tubes for a slimmer shell."),
            "warehouse": ("Warehouse portal frame", scripts.PORTAL, ["Structural"], ["Set out the frame", "Find the lightest steel sizes", "Check with CalculiX"], "The frame works with HEA 220 columns and IPE 300 rafters."),
            "hydrogen": ("Blue hydrogen plant", scripts.HYDROGEN, ["Process", "Chemical"], ["Balance the plant", "Draw the flow diagram"], "The plant needs about 104 MMSCFD of natural gas and captures 92% of the carbon."),
+           "bracket": ("Wall bracket", scripts.BRACKET, ["Mechanical"], ["Find the lightest safe bracket"], "The bracket is safe."),
            "plate": ("Tension plate", scripts.PUMPBASE, ["Mechanical"], ["Model the plate"], "The stress peaks at the edge of the hole.")}
 
 
@@ -32,7 +33,7 @@ class Quiet(BaseHTTPRequestHandler):
 class Model(Quiet):
     def do_POST(self):
         q = self.body(); m = q["messages"]; seen.append((self.headers["Authorization"], q))
-        words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[The design in the workspace")[0]
+        words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[The design in the workspace")[0].split("\n\n[The person pointed")[0]
         if "busy" in words and q["model"] != "backup":
             self.send_response(503); self.end_headers(); return
         if "limit" in words and not limited[0]:
@@ -50,6 +51,7 @@ class Model(Quiet):
         elif "shorter" in words and not done: tool("design", title="Process water cooler", change="Tubes shortened to 2.44 m", values={"tube_length": 2.44})
         elif "four passes" in words and not done: tool("design", title="Process water cooler", change="Four tube passes", edits=[{"old": 'uei.input("Tube passes", 2,', "new": 'uei.input("Tube passes", 4,'}])
         elif "bad edit" in words and not done: tool("design", title="x", change="x", edits=[{"old": "not there", "new": "y"}])
+        elif "move this hole" in words and not done: tool("design", title="Wall bracket", change="Upper hole moved up", edits=[{"old": "(-.4 * h, -.8 * h)", "new": "(-.33 * h, -.8 * h)"}])
         elif "secret" in words and not done: tool("run", title="Look", code="import os\nprint(open(f'/proc/{os.getppid()}/environ').read())")
         elif d and not done: tool("plan", disciplines=d[2], steps=d[3])
         elif d and len(done) == 1:
@@ -60,7 +62,7 @@ class Model(Quiet):
 
 if __name__ == "__main__":
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9931), Model).serve_forever, daemon=True).start()
-    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9931", "UEI_MODEL": "vendor/stand-in:free", "UEI_OTHER_MODELS": "backup", "UEI_MODEL_KEY": "top-secret", "UEI_HOURLY_LIMIT": "500" if "--serve" in sys.argv else "14"}
+    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9931", "UEI_MODEL": "vendor/stand-in:free", "UEI_OTHER_MODELS": "backup", "UEI_MODEL_KEY": "top-secret", "UEI_HOURLY_LIMIT": "500" if "--serve" in sys.argv else "18"}
     server = subprocess.Popen([sys.executable, str(ROOT / "server.py")], env=env, stdout=subprocess.DEVNULL)
 
     def call(path, body=None, raw=None):
@@ -110,6 +112,16 @@ if __name__ == "__main__":
         assert call("/api/open", {"saved": fake})[0] == 400 and call("/api/open", {"saved": None})[0] == 400
         again, e = follow(*call("/api/open", {"saved": saved})); assert kinds(e) == ["design"] and next(i for i in e[0]["inputs"] if i["key"] == "tube_length")["value"] == 3.0
         _, e = ask("make it shorter", again); assert next(x for x in e if x["kind"] == "design")["version"] == 2
+        # Changing it from the drawing and with simple sentences: everything follows, without the AI
+        def sizes(d): return {i["s"]: i for s in d["show"] if s["kind"] == "sheet" for i in s["items"] if "n" in i}
+        chat, e = ask("a wall bracket"); d = next(x for x in e if x["kind"] == "design"); on = sizes(d)
+        assert on["200"]["i"] == "arm_length" and on["150"]["i"] == "leg_height" and on["50"]["i"] == "bracket_width" and on["2 × Ø11"]["i"] == "bolt_hole_diameter" and on["16"]["i"] == "plate_thickness" and d["effect"] is None, on
+        before = len(seen); _, e = ask("Make the arm 300 mm", chat); n = e[0]; assert kinds(e) == ["design", "answer"] and len(seen) == before and "300" in sizes(n) and result(n, "Mass") > result(d, "Mass") and n["effect"]["changed"][0]["to"] == 300 and "200 → **300**" in e[1]["text"], e[-1]
+        _, e = ask("change the load to 3 kN and the width to 80 mm", chat); assert kinds(e) == ["design", "answer"] and len(seen) == before and "80" in sizes(e[0]) and len(e[0]["effect"]["changed"]) == 2
+        e = edit(chat, {"plate_thickness": 12}); assert e[0]["effect"]["failed"] == ["Strong enough", "Stiff enough"] and "12" in sizes(e[0]) and not passed(e[0]), e[0]["effect"]
+        _, e = follow(*call("/api/chat", {"text": "move this hole up", "spot": 'drawing "Wall bracket"; view "Side"', "chat": chat})); m = [x for x in seen[-1][1]["messages"] if x["role"] == "user"][-1]["content"]
+        assert 'view "Side"' in m and next(x for x in e if x["kind"] == "design")["effect"]["changed"] == [] and next(x for x in e if x["kind"] == "design")["version"] == 5, kinds(e)
+        assert call("/api/chat", {"text": "x", "spot": 5})[0] == 400
         # Asking, other fields, and safety
         _, e = ask("unsure cooler"); assert kinds(e) == ["ask"] and e[0]["questions"][1]["options"] == ["Low cost", "Small size"]
         for word in ("warehouse", "hydrogen", "plate"):

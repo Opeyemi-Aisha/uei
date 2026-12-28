@@ -309,12 +309,22 @@ HELD,1,3
                 flat = np.ptp(np.array(pts), axis=0)
                 if len(pts) > 2 and flat.min() < 0.02:  # A circle seen from its edge is a line.
                     pts = [min(pts), max(pts)]
-                s.poly(pts, closed=False)
+                s.poly(pts, closed=False, part="hole" if any(dash and np.all(np.abs(np.linalg.norm((e - c) - ((e - c) @ u)[:, None] * u, axis=1) - r) < 1e-6 + r * 1e-4) for c, _, u, r, dash in self.sides) else None)
             for p, q, u, r, dash in self.sides:
                 along, across = np.array([u[a], u[b]]), np.array([-u[b], u[a]])
                 if np.linalg.norm(along) > 0.999:
                     for k in (-r, r):
-                        s.poly([(x0 + (e[a] - self.low[a] + across[0] * k) * scale, y0 + (e[b] - self.low[b] + across[1] * k) * scale) for e in (p, q)], "hidden" if dash else "outline", closed=False)
+                        s.poly([(x0 + (e[a] - self.low[a] + across[0] * k) * scale, y0 + (e[b] - self.low[b] + across[1] * k) * scale) for e in (p, q)], "hidden" if dash else "outline", closed=False, part="hole" if dash else None)
+            sizes_here = {}
+            for p, q, u, r, dash in self.sides:
+                if dash and abs(u[a]) + abs(u[b]) < 1e-6:
+                    sizes_here.setdefault(round(r, 6), []).append(p)
+            for k, (r, at) in enumerate(sizes_here.items()):  # Name each hole size once, beside the lowest hole.
+                x, y = min(((x0 + (c[a] - self.low[a]) * scale, y0 + (c[b] - self.low[b]) * scale) for c in at), key=lambda c: (c[1], -c[0]))
+                edge = x0 + size[a] * scale
+                s.line(x + r * scale * .75, y - r * scale * .75, edge + 5, y - r * scale * .75 - 4 - 7 * k, layer="dim")
+                s.text(edge + 6, y - r * scale * .75 - 5 - 7 * k, (f"{len(at)} × " if len(at) > 1 else "") + f"Ø{r * 2000:.4g}", 3, layer="dim", part="hole size")
+            s.place(name, (x0 - gap / 2, y0 - gap / 2, x0 + size[a] * scale + gap / 2, y0 + size[b] * scale + gap / 2), x0 - self.low[a] * scale, y0 - self.low[b] * scale, scale, ("xyz"[a], "xyz"[b]))
             s.text(x0 + size[a] * scale / 2, y0 + size[b] * scale + 7, name, size=3, anchor="middle", bold=True)
         mm = lambda v: f"{v * 1000:.4g}"
         x0, y0 = views[0][3], views[0][4]
@@ -340,6 +350,12 @@ def lightest(build, options=PLATES, safety=1.5, movement=None):
     It halves the list each time, so a long list needs only a few simulations."""
     if callable(options):  # Designs saved earlier give the list first.
         build, options = options, build
+    usual = tuple(options) == PLATES
+    if usual:  # The person can always choose the thickness themselves.
+        made = next((i for i in uei._inputs if i["key"] == "plate_thickness"), None)
+        chosen = made["value"] if made else uei.input("Plate thickness", "Automatic", "mm", choices=["Automatic", *PLATES], group="Sizes")
+        if chosen in PLATES:
+            options = [chosen]
     options, done = list(options), {}
     uei._need(options, "give at least one option")
 
@@ -359,5 +375,5 @@ def lightest(build, options=PLATES, safety=1.5, movement=None):
         low += 1
     uei.table("Sizes simulated", ["Option", "Mass, kg", "Stress, MPa", "Safety factor", "Movement, mm"], [[str(options[i]), round(p.mass, 3), round(p.stress / 1e6, 1), round(p.safety, 2), float(f"{p.movement * 1000:.3g}")] for i, p in sorted(done.items())])
     done[low].option = options[low]
-    done[low].plate = options[low] if tuple(options) == PLATES else None
+    done[low].plate = options[low] if usual else None
     return done[low]

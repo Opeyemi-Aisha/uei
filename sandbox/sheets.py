@@ -27,7 +27,7 @@ class Sheet:
     """Everything here is in millimetres from the bottom left of a 420 by 297 sheet."""
 
     def __init__(self, title):
-        self.title, self.items, self.notes = uei._short(title, 90), [], []
+        self.title, self.items, self.notes, self.views = uei._short(title, 90), [], [], []
 
     def add(self, **item):
         uei._need(len(self.items) < 6000, "the drawing has too many lines")
@@ -50,10 +50,10 @@ class Sheet:
     def rect(self, x, y, w, h, **style):
         self.poly([(x, y), (x + w, y), (x + w, y + h), (x, y + h)], **style)
 
-    def arrow(self, x1, y1, x2, y2, layer="outline", head=2.4):
-        self.poly([(x1, y1), (x2, y2)], layer, closed=False)
+    def arrow(self, x1, y1, x2, y2, layer="outline", head=2.4, part=None):
+        self.poly([(x1, y1), (x2, y2)], layer, closed=False, part=part)
         a = math.atan2(y2 - y1, x2 - x1)
-        self.poly([(x2, y2), (x2 - head * math.cos(a - .32), y2 - head * math.sin(a - .32)), (x2 - head * math.cos(a + .32), y2 - head * math.sin(a + .32))], layer, "ink")
+        self.poly([(x2, y2), (x2 - head * math.cos(a - .32), y2 - head * math.sin(a - .32)), (x2 - head * math.cos(a + .32), y2 - head * math.sin(a + .32))], layer, "ink", part=part)
 
     def dim(self, p, q, offset, text, input=None):
         """A dimension line. offset moves it away from the two points, to the left of the direction p to q."""
@@ -70,6 +70,12 @@ class Sheet:
         turn = turn - 180 if turn > 91 else turn + 180 if turn < -89 else turn
         r = math.radians(turn)
         self.text(mid[0] - math.sin(r) * 1.1, mid[1] + math.cos(r) * 1.1, text, 3, "middle", "dim", input, turn)
+        self.items[-1].update(u=[round(float(c), 2) for c in u], v=[round(float(c), 2) for c in v])  # So that it can be dragged on the page.
+
+    def place(self, title, box, x0, y0, scale, axes=("across", "up")):
+        """Remember which part of the real object an area of the sheet shows, so that a click on it can be understood."""
+        if len(self.views) < 20:
+            self.views.append({"title": uei._short(title or "", 60), "box": [round(float(c), 2) for c in box], "x": round(float(x0), 4), "y": round(float(y0), 4), "k": float(scale), "axes": list(axes)})
 
     def view(self, title, window, box):
         """An area of the sheet that shows a part of the real world. window and box are (left, bottom, right, top)."""
@@ -86,7 +92,7 @@ class Sheet:
 
     def done(self, name=None):
         """Finish the drawing: add the frame and title block, show it and save a DXF."""
-        ink = "outline"
+        ink, drawn = "outline", len(self.items)
         self.poly([(10, 10), (410, 10), (410, 287), (10, 287)], ink)
         self.poly([(250, 10), (410, 10), (410, 28), (250, 28)], ink, "mint")
         self.text(254, 19.6, self.title, 3.6 if len(self.title) < 34 else 3.6 * 34 / len(self.title), bold=True)
@@ -94,7 +100,9 @@ class Sheet:
         self.text(406, 19.6, "UEI", 3.6, "end", bold=True)
         for i, n in enumerate(self.notes[:5]):
             self.text(15, 14 + 6 * (len(self.notes[:5]) - 1 - i), n, 2.5)
-        uei._add({"kind": "sheet", "title": self.title, "items": self.items})
+        for i in self.items[drawn:]:
+            i["x0"] = 1  # The frame, title block and notes are not part of the design.
+        uei._add({"kind": "sheet", "title": self.title, "items": self.items, "views": self.views})
         uei._keep(f"{name or self.title}.dxf".replace(" ", "_"), self._dxf())
 
     def _dxf(self):
@@ -124,6 +132,7 @@ class View:
         uei._need(r > l and t > b, "a view needs a window with some width and height")
         self.scale = min((R - L) / (r - l), (T - B - 9) / (t - b))
         self.x0, self.y0 = (L + R) / 2 - (l + r) / 2 * self.scale, (B + T - 9) / 2 - (b + t) / 2 * self.scale
+        sheet.place(title, box, self.x0, self.y0, self.scale)
         if title:
             sheet.text((L + R) / 2, min(T - 6, self.y0 + t * self.scale + 3), title, 3.2, "middle", bold=True)
 

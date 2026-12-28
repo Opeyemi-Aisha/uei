@@ -174,7 +174,7 @@ function paint2d(canvas, group, camera, position, color, triangles, lines, ratio
     g.stroke();
   }
 }
-function mesh({ title, nodes, triangles, lines, values, displacement, unit }) {
+function mesh({ title, nodes, triangles, lines, values, displacement, unit }, edit) {
   triangles = Uint32Array.from(triangles);
   lines = Uint32Array.from(lines);
   const canvas = el("canvas", { className: "model" }), count = nodes.length / 3, low = [Infinity, Infinity, Infinity], high = [-Infinity, -Infinity, -Infinity];
@@ -250,6 +250,36 @@ function mesh({ title, nodes, triangles, lines, values, displacement, unit }) {
   }
   const ask = () => { waiting ||= requestAnimationFrame(draw); };
   orbit.addEventListener("change", ask);
+  if (edit) {
+    let down = null;
+    canvas.addEventListener("pointerdown", (e) => { down = [e.clientX, e.clientY]; });
+    canvas.addEventListener("click", (e) => {
+      if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5 || edit.locked()) return;
+      const r = canvas.getBoundingClientRect(), hit = under((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2);
+      if (!hit) return;
+      const at = [0, 1, 2].map((k) => (nodes[3 * hit[0] + k] + nodes[3 * hit[1] + k] + nodes[3 * (hit[2] ?? hit[1]) + k]) / 3), value = values ? hit.reduce((sum, n) => sum + values[n], 0) / hit.length : null;
+      const place = ["x", "y", "z"].map((axis, k) => `${axis} = ${show(Math.round(at[k] * 1e5) / 1e2)} mm`).join(", "), here = value === null ? "" : `${show(Number(value.toPrecision(3)))} ${unit ?? ""}`.trim();
+      edit.pick({ item: {}, x: e.clientX, y: e.clientY, name: here ? `${here} here` : "This place", where: `3D model "${title}"; at (${place}) on the real object${here ? `; the value shown there is ${here}` : ""}` });
+    });
+  }
+  /** The triangle or bar nearest to the viewer at a point of the picture. */
+  function under(px, py) {
+    group.updateMatrixWorld(true); camera.updateMatrixWorld(true);
+    const p = new Float32Array(count * 3), v = new T.Vector3();
+    for (let i = 0; i < count; i++) { v.fromBufferAttribute(position, i).applyMatrix4(group.matrixWorld).project(camera); p.set([v.x, v.y, v.z], 3 * i); }
+    let best = null, near = Infinity;
+    for (let i = 0; i < triangles.length; i += 3) {
+      const [a, b, c] = [triangles[i], triangles[i + 1], triangles[i + 2]], side = (m, n) => (p[3 * n] - p[3 * m]) * (py - p[3 * m + 1]) - (p[3 * n + 1] - p[3 * m + 1]) * (px - p[3 * m]), s = [side(a, b), side(b, c), side(c, a)], depth = (p[3 * a + 2] + p[3 * b + 2] + p[3 * c + 2]) / 3;
+      if ((s.every((n) => n >= 0) || s.every((n) => n <= 0)) && depth < near) { near = depth; best = [a, b, c]; }
+    }
+    if (best) return best;
+    near = 0.04;
+    for (let i = 0; i < lines.length; i += 2) {
+      const [a, b] = [lines[i], lines[i + 1]], dx = p[3 * b] - p[3 * a], dy = p[3 * b + 1] - p[3 * a + 1], t = Math.min(1, Math.max(0, ((px - p[3 * a]) * dx + (py - p[3 * a + 1]) * dy) / (dx * dx + dy * dy || 1))), away = Math.hypot(px - p[3 * a] - t * dx, py - p[3 * a + 1] - t * dy);
+      if (away < near) { near = away; best = [a, b]; }
+    }
+    return best;
+  }
   fit(canvas, ask);
   let control = null;
   if (most) {
@@ -293,30 +323,125 @@ const FILLS = { mint: "#c4f2d1", sky: "#cfe5ff", butter: "#fff0b3", peach: "#ffd
 /** The colour, line width and fill of one drawing item, shared by the screen and the PDF. */
 export function look(item) { const [color, width] = LAYERS[item.l] ?? LAYERS.outline; return { color, width, fill: item.f === "ink" ? color : FILLS[item.f] ?? null }; }
 
+/** Round a dragged value to a step a person would choose, and keep it within its limits. */
+function snap(value, input, start) {
+  if (input?.choices) { const numbers = input.choices.filter((c) => typeof c === "number"); if (numbers.length) return numbers.reduce((a, b) => (Math.abs(b - value) < Math.abs(a - value) ? b : a)); }
+  const size = Math.abs(start) || 1, ten = 10 ** Math.floor(Math.log10(size)), step = size / ten >= 5 ? ten / 10 : size / ten >= 2 ? ten / 20 : ten / 50, round = Number((Math.round(value / step) * step).toPrecision(6));
+  return Math.min(input?.high ?? Infinity, Math.max(input?.low ?? 0, round));
+}
+
 const places = new Map(); // Where each drawing was left, so an update does not move it.
-/** A drawing sheet that can be moved and zoomed. onEdit(key, element) is called when a changeable value is pressed. */
-export function sheet({ title, items }, onEdit) {
-  const pic = svg("svg", { class: "sheet", role: "img", "aria-label": title }), W = 420, H = 297;
+/** A drawing sheet that can be moved and zoomed. With `edit`, everything on it can be changed:
+ *  edit.input(key) gives the value behind a size, edit.pick(what) is called for a click and edit.drag(what, value) after a size was dragged. */
+export function sheet({ title, items, views = [] }, edit) {
+  const pic = svg("svg", { class: "sheet", role: "img", "aria-label": title }), W = 420, H = 297, parts = [];
   let box = places.get(title) ?? { x: 0, y: 0, w: W };
   const apply = () => { box.w = Math.min(W, Math.max(40, box.w)); const h = box.w * H / W; box.x = Math.min(W - box.w, Math.max(0, box.x)); box.y = Math.min(H - h, Math.max(0, box.y)); pic.setAttribute("viewBox", `${box.x} ${box.y} ${box.w} ${h}`); pic.classList.toggle("near", box.w < W - 1); places.set(title, box); };
-  for (const i of items) {
-    const { color, width, fill } = look(i);
+  const sizes = [], isSize = (i) => i.t === "text" && (i.i || i.n !== undefined);
+  items.forEach((i, index) => {
+    const { color, width, fill } = look(i), mine = [];
     let node;
-    if (i.t === "poly") node = svg("path", { d: `${i.p.map(([x, y], k) => `${k ? "L" : "M"}${x} ${(H - y).toFixed(2)}`).join("")}${i.c ? "Z" : ""}`, stroke: color, "stroke-width": width, fill: i.c && fill ? fill : "none", ...(i.d ? { "stroke-dasharray": i.l === "center" ? "5 1.2 1.2 1.2" : "2 1.2" } : {}) });
-    else if (i.t === "circle") node = svg("circle", { cx: i.x, cy: H - i.y, r: i.r, stroke: color, "stroke-width": width, fill: fill ?? "none" });
-    else {
+    if (i.t === "poly") {
+      const d = `${i.p.map(([x, y], k) => `${k ? "L" : "M"}${x} ${(H - y).toFixed(2)}`).join("")}${i.c ? "Z" : ""}`;
+      node = svg("path", { d, stroke: color, "stroke-width": width, fill: i.c && fill ? fill : "none", ...(i.d ? { "stroke-dasharray": i.l === "center" ? "5 1.2 1.2 1.2" : "2 1.2" } : {}) });
+      if (edit && !i.x0 && i.l !== "dim") mine.push(node, svg("path", { d, class: "hit", fill: i.c && fill ? "#fff0" : "none" }));
+    } else if (i.t === "circle") {
+      node = svg("circle", { cx: i.x, cy: H - i.y, r: i.r, stroke: color, "stroke-width": width, fill: fill ?? "none" });
+      if (edit && !i.x0) mine.push(node, svg("circle", { cx: i.x, cy: H - i.y, r: i.r, class: "hit", fill: i.r < 12 ? "#fff0" : "none" }));
+    } else {
       node = svg("text", { x: i.x, y: H - i.y, "font-size": i.z, "text-anchor": i.a, fill: color, ...(i.b ? { "font-weight": 700 } : {}), ...(i.r ? { transform: `rotate(${-i.r} ${i.x} ${H - i.y})` } : {}) }, i.s);
-      if (i.i && onEdit) {
-        const spot = svg("g", { class: "edit", tabindex: 0, role: "button", "aria-label": `Change ${i.s}` }), wide = i.s.length * i.z * 0.56 + 3, left = i.a === "middle" ? i.x - wide / 2 : i.a === "end" ? i.x - wide + 1.5 : i.x - 1.5;
+      if (edit && isSize(i)) {
+        const spot = svg("g", { class: i.i ? "edit" : "edit loose", tabindex: 0, role: "button", "aria-label": `Change ${i.s}` }), wide = i.s.length * i.z * 0.56 + 3, left = i.a === "middle" ? i.x - wide / 2 : i.a === "end" ? i.x - wide + 1.5 : i.x - 1.5;
         spot.append(svg("rect", { x: left, y: H - i.y - i.z * 1.02, width: wide, height: i.z * 1.45, rx: 1.2, ...(i.r ? { transform: `rotate(${-i.r} ${i.x} ${H - i.y})` } : {}) }), node);
-        const press = (event) => { event.preventDefault(); onEdit(i.i, spot); };
-        spot.addEventListener("click", press);
-        spot.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") press(event); });
+        spot.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); edit.pick(about(index, spot)); } });
         node = spot;
-      }
+        mine.push(spot);
+        if (i.u) sizes.push([i, index, spot]);
+      } else if (edit && !i.x0) mine.push(node);
     }
     if (i.part) node.append(svg("title", {}, i.part));
-    pic.append(node);
+    pic.append(...(mine.includes(node) ? mine : [node]));
+    if (mine.length) { for (const m of mine) m.dataset.item = index; parts[index] = mine; }
+  });
+
+  /** What was clicked, in words that the AI can use: which view, what shape, and where on the real object. */
+  function about(index, element, at) {
+    const i = items[index], xs = i.t === "poly" ? i.p.map((p) => p[0]) : [i.x], ys = i.t === "poly" ? i.p.map((p) => p[1]) : [i.y], mid = [(Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2], spot = i.u ? [(i.u[0] + i.v[0]) / 2, (i.u[1] + i.v[1]) / 2] : at ?? mid;
+    const inside = ([x, y], b) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3], v = views.filter((w) => inside(mid, w.box)).sort((p, q) => (p.box[2] - p.box[0]) * (p.box[3] - p.box[1]) - (q.box[2] - q.box[0]) * (q.box[3] - q.box[1]))[0];
+    const real = v && ((p) => v.axes.map((axis, k) => `${axis} = ${show(Math.round(((p[k] - (k ? v.y : v.x)) / v.k) * 1e5) / 1e2)} mm`).join(", ")), wide = (n) => `${show(Math.round(n / v.k * 1e5) / 1e2)} mm`;
+    const kind = i.t === "circle" ? `a circle${v ? ` ${wide(2 * i.r)} across` : ""}` : i.t === "text" ? (isSize(i) ? `the size "${i.s}"` : `the text "${i.s}"`) : i.c ? "a closed shape" : i.p.length === 2 ? `a line${v ? ` ${wide(Math.hypot(xs[1] - xs[0], ys[1] - ys[0]))} long` : ""}` : "a curve or outline";
+    const near = items.filter((o) => o.t === "text" && o !== i && !o.x0).map((o) => [Math.hypot(o.x - spot[0], o.y - spot[1]), o.s]).sort((p, q) => p[0] - q[0]).slice(0, 4).map((o) => `"${o[1]}"`);
+    const where = [`drawing "${title}"`, v?.title && `view "${v.title}"`, kind, i.part && `part of "${i.part}"`, i.u && v ? `measured from (${real(i.u)}) to (${real(i.v)}) along its dimension line` : v && (i.t === "poly" && i.p.length === 2 ? `from (${real(i.p[0])}) to (${real(i.p[1])})` : `centre at (${real(mid)}) on the real object`), near.length && `labels close by: ${near.join(", ")}`].filter(Boolean).join("; ");
+    const links = i.part ? [...new Set(items.filter((o) => o.i && o.part === i.part).map((o) => o.i))] : [];
+    return { item: i, links, element, where, name: i.part ? i.part[0].toUpperCase() + i.part.slice(1) : i.t === "circle" ? "This circle" : i.t === "text" ? i.s : "This line" };
+  }
+
+  // Sizes can be dragged by their ends.
+  const grips = [];
+  let drag = null;
+  for (const [i, index, spot] of edit ? sizes : []) {
+    const long = Math.hypot(i.v[0] - i.u[0], i.v[1] - i.u[1]), input = i.i ? edit.input(i.i) : null;
+    if (long < 0.5) continue;
+    for (const end of long > 9 ? ["u", "v"] : ["v"]) {
+      const grip = svg("g", { class: `grip${i.i ? "" : " loose"}` });
+      grip.append(svg("circle", { cx: i[end][0], cy: H - i[end][1], r: 4.2, class: "reach" }), svg("circle", { cx: i[end][0], cy: H - i[end][1], r: 1.5 }), svg("title", {}, "Drag to change this size"));
+      grip.addEventListener("pointerdown", (e) => {
+        if (edit.locked() || (e.button ?? 0) !== 0) return;
+        e.preventDefault(); e.stopPropagation();
+        grip.setPointerCapture(e.pointerId);
+        const start = typeof input?.value === "number" ? input.value : i.n, sign = end === "v" ? 1 : -1, way = [(i.v[0] - i.u[0]) / long * sign, (i.v[1] - i.u[1]) / long * sign];
+        const ghost = svg("g", { class: "ghost" });
+        ghost.append(svg("line"), svg("rect", { rx: 1.6, height: 8 }), svg("text", { "font-size": 5, "text-anchor": "middle" }, ""));
+        pic.append(ghost);
+        pic.classList.add("dragging");
+        drag = { grip, ghost, from: [e.clientX, e.clientY], start, way, end, i, index, spot, input, value: start, long };
+      });
+      grip.addEventListener("pointermove", (e) => {
+        if (drag?.grip !== grip) return;
+        const mm = box.w / pic.getBoundingClientRect().width, moved = (e.clientX - drag.from[0]) * mm * drag.way[0] - (e.clientY - drag.from[1]) * mm * drag.way[1], raw = drag.start * Math.max(0.02, (drag.long + moved) / drag.long);
+        drag.value = snap(raw, drag.input, drag.start);
+        const reach = drag.long * (drag.value / drag.start - 1), other = drag.end === "v" ? i.u : i.v, tip = [i[drag.end][0] + drag.way[0] * reach, i[drag.end][1] + drag.way[1] * reach], words = `${show(drag.value)} ${drag.input?.unit ?? i.un ?? ""}`.trim(), mid = [(tip[0] + other[0]) / 2, H - (tip[1] + other[1]) / 2];
+        const [line, back, text] = drag.ghost.children;
+        for (const [k, n] of Object.entries({ x1: other[0], y1: H - other[1], x2: tip[0], y2: H - tip[1] })) line.setAttribute(k, n);
+        text.textContent = words;
+        text.setAttribute("x", mid[0]); text.setAttribute("y", mid[1] - 4.4);
+        back.setAttribute("x", mid[0] - words.length * 1.55 - 2); back.setAttribute("y", mid[1] - 10); back.setAttribute("width", words.length * 3.1 + 4);
+        grip.setAttribute("transform", `translate(${tip[0] - i[drag.end][0]} ${i[drag.end][1] - tip[1]})`);
+      });
+      const end_ = (keep) => () => {
+        if (drag?.grip !== grip) return;
+        const d = drag;
+        drag = null;
+        d.ghost.remove();
+        pic.classList.remove("dragging");
+        grip.removeAttribute("transform");
+        if (keep && d.value !== d.start) edit.drag(about(index, spot), d.value); else if (keep) edit.pick(about(index, spot));
+      };
+      grip.addEventListener("pointerup", end_(true));
+      grip.addEventListener("pointercancel", end_(false));
+      grips.push(grip);
+    }
+  }
+  pic.append(...grips);
+
+  if (edit) {
+    // Light up the whole part under the pointer.
+    let lit = [];
+    /** What the pointer means where things overlap: a size first, then a named part, then whatever is on top. */
+    const best = (e) => { const all = document.elementsFromPoint(e.clientX, e.clientY).map((n) => n.closest?.("[data-item]")).filter((n) => n && pic.contains(n)); return all.find((n) => n.matches(".edit")) ?? all.find((n) => items[n.dataset.item].part) ?? all[0]; };
+    const light = (index) => { for (const n of lit) n.classList.remove("lit"); lit = []; if (index === undefined || edit.locked()) return; const part = items[index].part; items.forEach((o, k) => { if (parts[k] && (k === index || (part && o.part === part))) lit.push(...parts[k]); }); for (const n of lit) n.classList.add("lit"); };
+    pic.addEventListener("pointerover", (e) => { if (e.pointerType === "mouse" && !drag) light(best(e)?.dataset.item); });
+    pic.addEventListener("pointerleave", () => light());
+    let down = null;
+    pic.addEventListener("pointerdown", (e) => { down = { x: e.clientX, y: e.clientY, item: best(e) }; }, true);
+    pic.addEventListener("click", (e) => {
+      const d = down;
+      down = null;
+      if (!d?.item || drag || Math.hypot(e.clientX - d.x, e.clientY - d.y) > 5 || edit.locked()) return;
+      const r = pic.getBoundingClientRect(), mm = box.w / r.width;
+      light(d.item.dataset.item);
+      edit.pick(about(Number(d.item.dataset.item), d.item, [box.x + (e.clientX - r.left) * mm, H - box.y - (e.clientY - r.top) * mm]));
+    });
   }
   const zoom = (factor, x = 0.5, y = 0.5) => { const w = Math.min(W, Math.max(40, box.w * factor)); box = { x: box.x + (box.w - w) * x, y: box.y + (box.w - w) * H / W * y, w }; apply(); };
   const fingers = new Map();
@@ -333,7 +458,7 @@ export function sheet({ title, items }, onEdit) {
   pic.addEventListener("wheel", (e) => { if (!e.ctrlKey && !e.metaKey) return; e.preventDefault(); const r = pic.getBoundingClientRect(); zoom(e.deltaY > 0 ? 1.12 : 0.89, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height); }, { passive: false });
   apply();
   const button = (text, label, act) => el("button", { type: "button", className: "round", textContent: text, ariaLabel: label, onclick: act });
-  return el("figure", { className: "drawing" }, pic, el("div", { className: "zoom" }, button("+", "Zoom in", () => zoom(0.7)), button("−", "Zoom out", () => zoom(1.43)), button("Fit", "Show the whole drawing", () => { box = { x: 0, y: 0, w: W }; apply(); })));
+  return el("figure", { className: "drawing" }, pic, edit ? el("figcaption", { className: "hint", textContent: "Click or tap anything on the drawing to change it, or drag the round ends of a size." }) : null, el("div", { className: "zoom" }, button("+", "Zoom in", () => zoom(0.7)), button("−", "Zoom out", () => zoom(1.43)), button("Fit", "Show the whole drawing", () => { box = { x: 0, y: 0, w: W }; apply(); })));
 }
 
 export function table({ title, columns, rows }) {
@@ -365,6 +490,6 @@ export function output(items) {
 }
 
 /** Draw one picture. A problem with one never hides the others. */
-export function draw(item, onEdit) {
-  try { return { plot, heatmap, mesh, sketch, sheet, table }[item.kind](item, onEdit); } catch (error) { console.error(error); return el("p", { className: "bad", textContent: `"${item.title}" could not be drawn in this browser.` }); }
+export function draw(item, edit) {
+  try { return { plot, heatmap, mesh, sketch, sheet, table }[item.kind](item, edit); } catch (error) { console.error(error); return el("p", { className: "bad", textContent: `"${item.title}" could not be drawn in this browser.` }); }
 }

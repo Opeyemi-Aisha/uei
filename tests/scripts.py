@@ -107,3 +107,18 @@ r.show("Stress in the plate", v, "MPa", r.last("DISP"))
 s = uei.sheet("Tension plate"); p = s.view("Front view", (-.1*L, -.3*W, 1.1*L, 1.3*W), box=(20, 60, 400, 250)); p.rect(0, 0, L, W, layer="steel", fill="mint"); p.circle(L/2, W/2, D/2, layer="steel", fill="paper")
 p.dim((0, 0), (L, 0), -14, f"{L*1000:.0f}"); p.dim((L, 0), (L, W), -12, f"{w:.0f}", input="plate_width"); p.text(L/2, W/2+D/2, f"Ø{d:.0f}", dy=2, anchor="middle", input="hole_diameter"); p.arrow(L, W/2, L*1.08, W/2, layer="hot"); s.note(f"Plate {t:.0f} mm thick"); s.done()
 '''
+BRACKET = '''
+arm = uei.input("Arm length", 200, "mm", 80, 500, "Shape")
+leg = uei.input("Leg height", 150, "mm", 80, 400, "Shape")
+wide = uei.input("Bracket width", 50, "mm", 30, 150, "Shape")
+bolt = uei.input("Bolt hole diameter", 11, "mm", 5, 26, "Shape")
+load = uei.input("Load", 2.0, "kN", 0.1, 20, "Loads")
+def build(t):
+    a, h, b, t = arm / 1000, leg / 1000, wide / 1000, t / 1000
+    q = uei.Part("S275"); q.plate([(0, -h), (0, 0), (a, 0), (a, -t), (t, -t), (t, -h)], b, "xz").round_edge((t, b / 2, -t), t)
+    for z in (-.4 * h, -.8 * h): q.hole((-.01, b / 2, z), (.1, 0, 0), bolt / 2000)
+    return q.fix("x=0").force("z=0", (0, 0, -load * 1000), within=((a - .02, 0, -1), (a, b, 1)))
+p = uei.lightest(build, safety=1.5, movement=arm / 100000)
+p.report(movement=arm / 100000); p.show()
+p.drawing("Wall bracket", inputs={"x": "arm_length"}, sizes=[((arm / 1000, 0, 0), (arm / 1000, 0, -p.option / 1000), None)])
+'''

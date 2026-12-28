@@ -24,6 +24,8 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import editing
+
 HERE = Path(__file__).resolve().parent
 WEB, SANDBOX = HERE / "web", HERE / "sandbox"
 MODEL_URL = (os.environ.get("UEI_MODEL_URL") or "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
@@ -523,12 +525,18 @@ def make_design(chat, title, change, code, values, who):
         done.update(ok=False, summary="The run failed: this script shows no result and no drawing, so it is not a design. Use run for trials, and call design with the complete script.\n" + done["summary"])
     if done["ok"]:
         used = {i["key"]: i["value"] for i in done["inputs"] if str(i["value"]) != str(i["first"])}
+        try:
+            editing.link(done["show"], done["inputs"])
+        except Exception as error:  # The drawing can still be shown and changed in other ways.
+            print(f"The sizes on a drawing could not be joined to their values: {error!r}", file=sys.stderr)
+        old, facts = current(chat), editing.keep(done)
+        effect = editing.effect(old.get("facts"), facts) if old and change != "Opened again" else None
         del chat["designs"][chat["at_design"] + 1:]
         if change == "Opened again":
             chat["designs"].clear()
-        chat["designs"].append({"title": title, "change": change, "code": code, "values": used, "summary": done["summary"]})
+        chat["designs"].append({"title": title, "change": change, "code": code, "values": used, "summary": done["summary"], "facts": facts, "inputs": done["inputs"]})
         chat["at_design"] = len(chat["designs"]) - 1
-        chat["events"].append({"kind": "design", "title": title, "change": change, "by": who, "version": len(chat["designs"]), "code": code, **{k: done[k] for k in ("show", "files", "used", "inputs")}})
+        chat["events"].append({"kind": "design", "title": title, "change": change, "by": who, "version": len(chat["designs"]), "effect": effect, "code": code, **{k: done[k] for k in ("show", "files", "used", "inputs")}})
     return done
 
 
@@ -591,12 +599,33 @@ def carry_out(chat, name, given, tools, say):
     return done["summary"], False
 
 
-def solve(chat, words):
-    """Answer one message: plan, ask or design, read what the programs say, and repeat until there is an answer."""
+def change_from_words(chat, words, values):
+    """The message only sets values of the design, such as "make the arm 300 mm", so it is done at once and without the AI."""
+    chat["status"] = "Changing the design"
+    d = current(chat)
+    names = {k: n for k, n, _, _ in d["facts"]["inputs"]}
+    done = make_design(chat, d["title"], "Changed " + ", ".join(names.get(k, k) for k in values).lower(), d["code"], {**d["values"], **values}, "you")
+    if done["ok"]:
+        effect = chat["events"][-1]["effect"]
+        text = editing.tell(effect) if effect["changed"] else "The design already has that value, so nothing changed."
+    else:
+        reason = why_not(done)
+        text = f"That change does not work, so I left the design as it was. {reason}"
+    chat["turns"].append({"ask": words, "runs": [{"title": "Change", "summary": done["summary"]}], "answer": text})
+    chat["events"].append({"kind": "answer", "text": text, "sure": True})
+
+
+def solve(chat, words, spot=""):
+    """Answer one message: plan, ask or design, read what the programs say, and repeat until there is an answer.
+    spot says which place on the drawing the person pointed at."""
     say = lambda **event: chat["events"].append(event)
     try:
+        values = None if spot or not current(chat) else editing.plain_change(words, current(chat).get("inputs"))
+        if values:
+            return change_from_words(chat, words, values)
+        pointed = f"\n\n[The person pointed at this place in the workspace: {spot}. Work out which part of the script makes it, and change that, so that the shape, the simulation, the results and the calculations all follow. Keep everything else as it is. If they give a size that the script works out itself, make it a value they can set. If it can no longer pass the checks with that, still do it and say plainly what now fails.]" if spot else ""
         prompt, tools = instructions()
-        messages = [{"role": "system", "content": prompt}, *story(chat), {"role": "user", "content": words + design_note(chat)}]
+        messages = [{"role": "system", "content": prompt}, *story(chat), {"role": "user", "content": words + pointed + design_note(chat)}]
         turn = {"ask": words, "runs": [], "answer": ""}
         chat["turns"].append(turn)
         for _ in range(16):
@@ -638,6 +667,12 @@ def solve(chat, words):
         chat["live"], chat["busy"], chat["at"] = "", False, time.time()
 
 
+def why_not(done):
+    """The reason a design could not be worked out, without the technical wrapping."""
+    reason = re.sub(r"^The run failed: (\w+Error: )?", "", done["summary"].split("\n")[0])
+    return re.sub(r" \(line \d+: .*\)$", "", reason)[:600]
+
+
 def change(chat, values, title=None):
     """The person changed a value, so work the design out again. No AI is involved."""
     d = current(chat)
@@ -645,9 +680,7 @@ def change(chat, values, title=None):
         names = ", ".join(values) if values else ""
         done = make_design(chat, d["title"], title or f"Changed {names.replace('_', ' ')}"[:200], d["code"], {**d["values"], **values}, "you")
         if not done["ok"]:
-            reason = re.sub(r"^The run failed: (\w+Error: )?", "", done["summary"].split("\n")[0])
-            reason = re.sub(r" \(line \d+: .*\)$", "", reason)
-            chat["events"].append({"kind": "refused", "text": f"That change does not work: {reason[:600]}"})
+            chat["events"].append({"kind": "refused", "text": f"That change does not work: {why_not(done)}"})
     except Stopped:
         chat["events"].append({"kind": "refused", "text": "Stopped."})
     except Exception as error:
@@ -739,10 +772,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def start(self):
         given = self.body(60_000)
-        words = given.get("text")
-        if not isinstance(words, str) or not words.strip():
+        words, spot = given.get("text"), given.get("spot") or ""
+        if not isinstance(words, str) or not words.strip() or not isinstance(spot, str) or len(spot) > 2000:
             raise Refused(400, "Type a problem first.")
-        self.begin(given, asked, HOURLY, lambda chat: (solve, (words.strip(),)))
+        self.begin(given, asked, HOURLY, lambda chat: (solve, (words.strip(), " ".join(spot.split()))))
 
     def edit(self):
         given = self.body(20_000)

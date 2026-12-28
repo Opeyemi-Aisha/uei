@@ -74,7 +74,7 @@ async function open(p) {
   if (busy) return;
   fresh();
   project = p;
-  $("ask").placeholder = "Ask for a change or a reason";
+  $("ask").placeholder = "Change it or ask why";
   body.classList.add("talking");
   const job = busy = { quick: true, stopping: false };
   setBusy(true);
@@ -149,7 +149,7 @@ function setBusy(on, editing = false) {
   for (const f of document.querySelectorAll(".form:not(.sent) button")) f.disabled = on;
 }
 
-async function solve(ask) {
+async function solve(ask, spot) {
   const job = { stopping: false }, status = el("p", { className: "status", role: "status", textContent: "Reading the problem" }), live = el("div", { className: "words", hidden: true });
   const answer = el("div", { className: "answer" }, live, status), article = el("article", {}, el("div", { className: "ask", textContent: ask }), answer);
   const add = (node) => { live.before(node); return node; }, note = (text, bad) => answer.append(el("p", { className: bad ? "note bad" : "note", textContent: text }));
@@ -157,7 +157,7 @@ async function solve(ask) {
   busy = job;
   project ??= { id: crypto.randomUUID?.() ?? String(Date.now()), title: ask.slice(0, 80) };
   if (!body.classList.contains("talking")) { body.classList.add("talking"); view("chat"); }
-  $("ask").placeholder = "Ask for a change or a reason";
+  $("ask").placeholder = "Change it or ask why";
   $("talk").append(article);
   setBusy(true);
   article.scrollIntoView({ block: "start" });
@@ -170,11 +170,11 @@ async function solve(ask) {
     run(e) { last = runCard(e); add(last.card); },
     done(e) { result = e; last.finish(e); },
     design(e) { for (const d of answer.querySelectorAll("details[open]")) d.open = false; work.show(e); add(el("button", { type: "button", className: "made", onclick: () => view("work") }, el("b", { textContent: e.show.some((s) => s.kind === "check" && !s.passed) ? `Version ${e.version} failed a check` : e.version > 1 ? `Version ${e.version} is ready` : "The design is ready" }), el("span", { textContent: e.version > 1 && e.change ? e.change : e.title }))); if (body.dataset.view === "chat") body.classList.add("new"); },
-    answer(e) { text = e.text; add(el("div", { className: "words" }, words(text))); },
+    answer(e) { text = e.text; if (e.sure) quiet = true; add(el("div", { className: "words" }, words(text))); },
     note(e) { quiet = true; note(e.text, e.bad); },
   };
   try {
-    await follow("api/chat", { text: ask }, job, handle, (now) => {
+    await follow("api/chat", spot ? { text: ask, spot } : { text: ask }, job, handle, (now) => {
       live.hidden = !now.live;
       if (now.live) live.replaceChildren(words(now.live));
       status.textContent = job.stopping ? "Stopping" : now.status;
@@ -203,6 +203,7 @@ async function solve(ask) {
 
 const work = workspace($("work"), {
   save,
+  say(words, spot) { if (busy) return; if (matchMedia("(max-width:959px)").matches) view("chat"); solve(words, spot); },
   async change(values) {
     if (busy) return "UEI is still working on the last step.";
     const job = busy = { quick: true, stopping: false };
