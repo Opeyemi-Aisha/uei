@@ -34,9 +34,13 @@ export function workspace(root, { change, back, save, project, say }) {
     said.hidden = true;
     root.classList.add("waiting");
     field?.classList.add("asked");
+    const began = Date.now(), clock = el("span"), tick = () => { const s = Math.round((Date.now() - began) / 1000); clock.textContent = s > 3 ? ` ${s} s` : ""; }, timer = setInterval(tick, 1000);
+    effect.replaceChildren(el("div", {}, el("p", {}, el("strong", { textContent: `${input.name}: ${show(input.value)} → ${show(value)} ${input.unit}`.trim() })), el("p", {}, "Redrawing and simulating again", clock)));
+    effect.hidden = false;
     const refused = await change({ [key]: value });
+    clearInterval(timer);
     root.classList.remove("waiting");
-    if (refused) { inputs(); said.textContent = refused; said.hidden = false; return; }
+    if (refused) { effect.hidden = true; inputs(); said.textContent = refused; said.hidden = false; return; }
     if (where && now().version !== from && !of("sheet").some((s) => s.items.some((i) => i.i === key && i.n !== undefined))) {
       await step(-1);
       said.textContent = `That size does not come from "${input.name}", so I put it back. Ask UEI to change it instead.`;

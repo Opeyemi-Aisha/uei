@@ -248,13 +248,14 @@ HELD,1,3
         off = float(np.linalg.norm(self.reaction + self.push) / np.linalg.norm(self.push))
         uei.check("The support carries the whole load", off < 0.01, f"The held face pushes back with {np.linalg.norm(self.reaction):.4g} N against {np.linalg.norm(self.push):.4g} N of load")
         if refine:
-            keep = {k: v for k, v in self.__dict__.items()}
-            fine = (self.movement, self.stress)
-            try:
-                self.solve(self.size * 1.4, name="coarser_mesh")
-                rough = (self.movement, self.stress)
-            finally:
-                self.__dict__.update(keep)
+            fine, rough = (self.movement, self.stress), getattr(self, "rough", None)
+            if not rough:  # A search for the lightest part has already tried this one with larger elements.
+                keep = {k: v for k, v in self.__dict__.items()}
+                try:
+                    self.solve(self.size * 1.4, name="coarser_mesh")
+                    rough = (self.movement, self.stress)
+                finally:
+                    self.__dict__.update(keep)
             d = [abs(a - b) / a for a, b in zip(fine, rough)]
             uei.check("The answer does not depend on the mesh", d[0] < 0.05 and d[1] < 0.15, f"With larger elements the movement changes by {d[0]:.1%} and the highest stress by {d[1]:.1%}. Limits 5% and 15%")
         uei.step("Safety factor", "yield strength / highest von Mises stress", round(self.safety, 2))
@@ -364,12 +365,20 @@ def lightest(build, options=PLATES, safety=1.5, movement=None):
             done[i] = build(options[i]).solve(name="trial", rough=1.4)
         return done[i].safety >= safety and (not movement or done[i].movement <= movement)
     low, high = 0, len(options) - 1
+    sizes = options if all(isinstance(o, (int, float)) and o > 0 for o in options) else None
+    guess = high // 2
     while low < high:
-        middle = (low + high) // 2
-        low, high = (low, middle) if good(middle) else (middle + 1, high)
+        guess = min(max(guess, low), high - 1)
+        low, high, last = (low, guess, guess) if good(guess) else (guess + 1, high, guess)
+        guess = (low + high) // 2
+        if sizes:  # Stress falls with the square of a thickness and movement with its cube, which tells where to look next.
+            need = sizes[last] * max((safety / done[last].safety) ** .5, (done[last].movement / movement) ** (1 / 3) if movement else 0)
+            guess = next((i for i, o in enumerate(sizes) if o >= need * .995), high)
     # The trials use larger elements to be quick. The chosen size is simulated properly, and moves up if that shows it is not safe.
     while True:
+        rough = done.get(low)
         done[low] = build(options[low]).solve()
+        done[low].rough = (rough.movement, rough.stress) if rough else None
         if low == len(options) - 1 or good(low):
             break
         low += 1
