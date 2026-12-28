@@ -586,9 +586,12 @@ def carry_out(chat, name, given, tools, say):
             done["summary"] += "\nWarning: this design has no uei.input, so the person cannot change anything. Add inputs."
         if done["ok"] and not any(i["kind"] in ("sheet", "mesh") for i in done["show"]):
             done["summary"] += "\nWarning: this design has no drawing and no 3D model. Add one."
+        if done["ok"]:
+            chat["unfinished"] = f"The design fails its own checks: {', '.join(bad)[:400]}." if bad else ""
         kinds, script = {i["kind"] for i in done["show"]}, code or ""
         if done["ok"] and "flowsheet(" in script and "Plant(" not in script and "epanet(" not in script:
             done["summary"] += "\nThe design is not finished: a process plant needs its full simulation, material and energy balances, equipment list and P&IDs. Rebuild it with uei.Plant, p.report(), p.drawing() and p.show(), and call design again now."
+            chat["unfinished"] = chat["unfinished"] or "The design was not made with uei.Plant, so it has no balances, equipment list or P&IDs."
         elif done["ok"] and not kinds & {"mesh", "plot", "heatmap"}:
             done["summary"] += "\nThe design is not finished: the person sees no simulation. Show what was simulated over the object, over time or over a range with uei.mesh, uei.heatmap or uei.plot, and call design again now."
     elif name == "dwsim" and len(tools) > len(TOOLS):
@@ -635,6 +638,7 @@ def solve(chat, words, spot=""):
         messages = [{"role": "system", "content": prompt}, *story(chat), {"role": "user", "content": words + pointed + design_note(chat)}]
         turn = {"ask": words, "runs": [], "answer": ""}
         chat["turns"].append(turn)
+        chat["unfinished"], fresh, sent_back = "", not current(chat), 0
         for _ in range(16):
             chat["live"] = ""
             reply, calls = ask_model(chat, messages, tools)
@@ -646,6 +650,11 @@ def solve(chat, words, spot=""):
             if not calls:
                 if not reply:
                     raise Trouble("The AI gave an empty answer. Please try again.")
+                if fresh and chat["unfinished"] and sent_back < 2:  # A new design is not handed over while it fails, until it has been tried again.
+                    sent_back += 1
+                    chat["status"] = "Improving the design"
+                    messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": f"[Not finished yet, and the person has not seen that answer. {chat['unfinished']} Find the cause in the script, correct it and call design again. Do not explain the failure away. Only if you can show with numbers that it is impossible, answer again and say so plainly.]"}]
+                    continue
                 turn["answer"] = reply
                 say(kind="answer", text=reply)
                 return

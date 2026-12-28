@@ -30,6 +30,9 @@ class Quiet(BaseHTTPRequestHandler):
     def body(self): return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
 
 
+WEAK = 'a = uei.input("Size", 5, "mm")\nuei.plot("Load", [0, 1], {"N": [0, a]})\ns = uei.sheet("Weak"); s.text(50, 50, "x"); s.done()\nuei.check("Strong enough", False)'
+
+
 class Model(Quiet):
     def do_POST(self):
         q = self.body(); m = q["messages"]; seen.append((self.headers["Authorization"], q))
@@ -47,7 +50,9 @@ class Model(Quiet):
             for w in text.split(" "): send(content=w + " ")
         done = [x for x in m if x["role"] == "tool"]
         d = next((v for k, v in DESIGNS.items() if k in words.lower()), None)
-        if "unsure" in words and not done: tool("ask", message="The size depends on two things I do not know.", questions=[{"question": "How much water must be cooled?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
+        if words.startswith("[Not finished"): tool("design", title="Weak", change="Stronger", code=WEAK.replace("False", "True")) if len(done) == 1 else talk("Now it is strong.")
+        elif "too weak" in words: tool("design", title="Weak", change="First", code=WEAK) if not done else talk("It is fine as it is.")
+        elif "unsure" in words and not done: tool("ask", message="The size depends on two things I do not know.", questions=[{"question": "How much water must be cooled?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
         elif "shorter" in words and not done: tool("design", title="Process water cooler", change="Tubes shortened to 2.44 m", values={"tube_length": 2.44})
         elif "four passes" in words and not done: tool("design", title="Process water cooler", change="Four tube passes", edits=[{"old": 'uei.input("Tube passes", 2,', "new": 'uei.input("Tube passes", 4,'}])
         elif "bad edit" in words and not done: tool("design", title="x", change="x", edits=[{"old": "not there", "new": "y"}])
@@ -62,7 +67,7 @@ class Model(Quiet):
 
 if __name__ == "__main__":
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9931), Model).serve_forever, daemon=True).start()
-    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9931", "UEI_MODEL": "vendor/stand-in:free", "UEI_OTHER_MODELS": "backup", "UEI_MODEL_KEY": "top-secret", "UEI_HOURLY_LIMIT": "500" if "--serve" in sys.argv else "18"}
+    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9931", "UEI_MODEL": "vendor/stand-in:free", "UEI_OTHER_MODELS": "backup", "UEI_MODEL_KEY": "top-secret", "UEI_HOURLY_LIMIT": "500" if "--serve" in sys.argv else "19"}
     server = subprocess.Popen([sys.executable, str(ROOT / "server.py")], env=env, stdout=subprocess.DEVNULL)
 
     def call(path, body=None, raw=None):
@@ -122,6 +127,8 @@ if __name__ == "__main__":
         _, e = follow(*call("/api/chat", {"text": "move this hole up", "spot": 'drawing "Wall bracket"; view "Side"', "chat": chat})); m = [x for x in seen[-1][1]["messages"] if x["role"] == "user"][-1]["content"]
         assert 'view "Side"' in m and next(x for x in e if x["kind"] == "design")["effect"]["changed"] == [] and next(x for x in e if x["kind"] == "design")["version"] == 5 and next(x for x in e if x["kind"] == "design")["title"] == "Wall bracket", kinds(e)
         assert call("/api/chat", {"text": "x", "spot": 5})[0] == 400
+        # A new design that fails its own checks goes back to the AI, and only the good answer is shown
+        _, e = ask("this is too weak"); assert kinds(e) == ["run", "design", "done", "run", "design", "done", "answer"] and "strong" in e[-1]["text"] and passed(e[4]), e
         # Asking, other fields, and safety
         _, e = ask("unsure cooler"); assert kinds(e) == ["ask"] and e[0]["questions"][1]["options"] == ["Low cost", "Small size"]
         for word in ("warehouse", "hydrogen", "plate"):

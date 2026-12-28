@@ -4,6 +4,7 @@ A plant is written as a function that calls the units in the order in which the 
 Cantera (NASA data: enthalpy, entropy, chemical equilibrium) and CoolProp (boiling, condensing and real behaviour of
 nearly pure fluids). Inside, flows are kmol/h, temperatures K, pressures bar and powers MW.
 """
+import dis
 import functools
 import math
 import re
@@ -138,6 +139,9 @@ class Stream:
     def __getitem__(self, c):
         return self.n.get(c, 0.0)
 
+    def __iter__(self):
+        raise ValueError(f'"{self.name}" is one stream, so write s = p.autothermal(...) or s = p.heat(...). The oxygen or air is p.stream("Oxygen") after the run')
+
     T = property(lambda s: s._T - 273.15)
     total = property(lambda s: sum(s.n.values()))
     mass = property(lambda s: sum(v * mw(c) for c, v in s.n.items()))
@@ -198,6 +202,25 @@ class Stream:
             a, b = Stream("", self.n, T, self.P, 1.0).enthalpy(), Stream("", self.n, T, self.P, 0.0).enthalpy()
             out.wet = min(1.0, max(0.0, (b - H) / (b - a)))
         return out
+
+
+class Ends:
+    """The two streams that leave a unit, by name, so that they cannot be mixed up."""
+
+    def __init__(self, unit, **streams):
+        self._unit, self._names = unit, list(streams)
+        self.__dict__.update(streams)
+
+    def __iter__(self):
+        raise ValueError(f"p.{self._unit} gives one object with two streams. Write x = p.{self._unit}(...), then use x.{self._names[0]} and x.{self._names[1]}")
+
+    def __getattr__(self, name):
+        raise ValueError(f"p.{self.__dict__.get('_unit')} gives two streams, x.{self.__dict__.get('_names', ['', ''])[0]} and x.{self.__dict__.get('_names', ['', ''])[1]}. Choose one before asking for .{name}")
+
+
+def _MW(v):
+    """Megawatts as people write them."""
+    return f"{v:,.0f} MW" if abs(v) >= 100 else f"{v:.3g} MW"
 
 
 def _comp(given):
@@ -278,6 +301,10 @@ class Unit:
 class Plant:
     def __init__(self, title, build, **settings):
         """build(p, **settings) calls the units of the plant p in order. Recycles are repeated until they settle."""
+        used = {i.argval for i in dis.get_instructions(build) if isinstance(i.argval, (str, tuple))}
+        used = {n for v in used for n in (v if isinstance(v, tuple) else (v,))} | set(build.__code__.co_cellvars)
+        idle = [k for k in settings if k in build.__code__.co_varnames and k not in used]
+        uei._need(not idle, f"the build function never uses its setting {', '.join(idle)}, so changing it would do nothing. Use it, for example to set a flow, or leave it out")
         self.title, self.build, self.settings, self.held, self.rounds = title, build, settings, {}, 0
         past = []
         for self.rounds in range(1, 161):
@@ -350,6 +377,7 @@ class Plant:
         self.tags.add(tag)
         for s in ins:
             uei._need(s.goes is None, f'the stream "{s.name}" is used twice, by {s.goes} and {tag}. Use p.split to send it to two places')
+            uei._need(s.role != "product", f'the stream "{s.name}" was named a product, so it leaves the plant and cannot also enter {tag}')
             s.goes = tag
         u = Unit(tag, kind, uei._short(label or tag, 60), ins, outs, heat, power, **more)
         for s in outs:
@@ -385,6 +413,7 @@ class Plant:
 
     def product(self, name, stream):
         """Name what leaves the plant. Anything that is not used counts as leaving too."""
+        uei._need(stream.goes is None, f'the stream "{stream.name}" already goes to {stream.goes}, so it does not leave the plant. Leave out p.product for it, or use p.split')
         stream.role, stream.end, stream.name = "product", uei._short(name, 60), uei._short(name, 60)
         return stream
 
@@ -430,6 +459,7 @@ class Plant:
         ins, s = self._join(tag, stream)
         out = self._new(name or s.name, s.n, T + 273.15, s.P - dp)
         duty = (out.enthalpy() - s.enthalpy()) / 3.6e6
+        uei._need(not (by == "steam" and duty > 0 and T > 320), f'{tag}: steam cannot heat a stream to {T:.0f} °C. Use by="fired", or p.exchange with a hotter stream')
         if by is None:
             by = ("steam" if T < 230 else "fired") if duty > 0 else "steam raising" if T > 170 else "cooling water"
         kind = "heater" if duty >= 0 else "cooler"
@@ -439,10 +469,10 @@ class Plant:
 
     cool = heat
 
-    def exchange(self, tag, hot, cold, hot_out=None, cold_out=None, dp=0.3, label="Feed and product exchanger", names=(None, None), input=None):
-        """Heat one stream with another. Give hot_out or cold_out in °C. Returns (hot stream, cold stream)."""
+    def exchange(self, tag, hot, cold, hot_out=None, cold_out=None, dp=0.3, label="Feed and product exchanger", hot_name=None, cold_name=None, input=None):
+        """Heat one stream with another. Give hot_out or cold_out in °C. Returns x with x.hot and x.cold, as they leave."""
         uei._need((hot_out is None) != (cold_out is None), f"give {tag} either hot_out or cold_out")
-        a, b = Stream(names[0] or hot.name, hot.n, hot._T, hot.P - dp), Stream(names[1] or cold.name, cold.n, cold._T, cold.P - dp)
+        a, b = Stream(hot_name or hot.name, hot.n, hot._T, hot.P - dp), Stream(cold_name or cold.name, cold.n, cold._T, cold.P - dp)
         if hot_out is not None:
             a._T = hot_out + 273.15
             Q = hot.enthalpy() - a.enthalpy()
@@ -463,7 +493,7 @@ class Plant:
         self.streams += [a, b]
         self._unit(tag, "exchanger", label, [hot, cold], [a, b], 0.0, input=input, duty=Q / 3.6e6, near=near, UA=UA)
         self.units[-1].info["duty_of"] = (hot, a)
-        return a, b
+        return Ends("exchange", hot=a, cold=b)
 
     def reactor(self, tag, feed, T=None, reactions=None, conversion=None, approach=0.0, dp=0.5, species=None, label="Reactor", name=None, ghsv=None, input=None):
         """T in °C, or None for a reactor without heating or cooling. With reactions such as ["CO + H2O = CO2 + H2"] only these go to
@@ -510,7 +540,7 @@ class Plant:
         return out
 
     def autothermal(self, tag, feed, T, oxidant={"O2": 0.995, "Ar": 0.005}, T_oxidant=150.0, oxidant_name="Oxygen", dp=1.0, label="Autothermal reformer", approach=0.0, name=None, ghsv=None, input=None):
-        """A reactor that is heated by burning part of its feed. Finds the oxygen or air that brings it to T in °C. Returns (product, oxidant)."""
+        """A reactor that is heated by burning part of its feed. Finds the oxygen or air that brings it to T in °C. Returns the product."""
         ins, s = self._join(tag, feed)
         mixture, P = _comp(oxidant), s.P - dp
         share = sum(mixture.values())
@@ -529,31 +559,31 @@ class Plant:
         ox.role, ox.end, ox.input, out.name = "feed", oxidant_name, None, uei._short(name or f"{label} outlet", 60)
         self.streams += [ox, out]
         self._unit(tag, "reactor", label, [*ins, ox], [out], 0.0, input=input, ghsv=ghsv, whole=True, shift=approach, fires=True)
-        return out, ox
+        return out
 
-    def flash(self, tag, stream, label="Separator drum", names=("", ""), dp=0.1):
-        """Let liquid and gas part. Cool the stream first. Returns (gas, liquid)."""
+    def flash(self, tag, stream, label="Separator drum", gas_name="", liquid_name="", dp=0.1):
+        """Let liquid and gas part. Cool the stream first. Returns x with x.gas and x.liquid."""
         ins, s = self._join(tag, stream)
         wet = s.liquid()
         P = s.P - dp
-        gas = self._new(names[0] or s.name, {c: v - wet.get(c, 0) for c, v in s.n.items()}, s._T, P, 0.0 if wet else None)
-        drops = self._new(names[1] or "Condensate", {c: v for c, v in wet.items()}, s._T, P, 1.0)
+        gas = self._new(gas_name or s.name, {c: v - wet.get(c, 0) for c, v in s.n.items()}, s._T, P, 0.0 if wet else None)
+        drops = self._new(liquid_name or "Condensate", {c: v for c, v in wet.items()}, s._T, P, 1.0)
         heat = (gas.enthalpy() + drops.enthalpy() - s.enthalpy()) / 3.6e6
         self._unit(tag, "drum", label, ins, [gas, drops], heat if abs(heat) > 1e-9 else 0.0)
-        return gas, drops
+        return Ends("flash", gas=gas, liquid=drops)
 
-    def separate(self, tag, stream, removed, T=None, P=None, removed_T=None, removed_P=None, kind="column", label="Absorber", names=("", ""), heat=0.0, power=0.0, input=None):
-        """Take the given part of each substance out, such as {"CO2": 0.98}. Returns (what is left, what was removed).
+    def separate(self, tag, stream, removed, T=None, P=None, removed_T=None, removed_P=None, kind="column", label="Absorber", rest_name="", removed_name="", heat=0.0, power=0.0, input=None):
+        """Take the given part of each substance out, such as {"CO2": 0.98}. Returns x with x.removed and x.rest.
         heat is the reboiler heat in GJ and power the pumping in kWh, each for one tonne removed. kind is "column", "psa", "membrane" or "vessel"."""
         ins, s = self._join(tag, stream)
         parts = {c: v for c, v in zip(_comp({k: 1 for k in removed}), removed.values())}
         uei._need(all(0 <= v <= 1 for v in parts.values()), f"the parts removed in {tag} must be between 0 and 1")
         t = s._T if T is None else T + 273.15
-        rest = self._new(names[0] or f"{s.name} after {label.lower()}", {c: v * (1 - parts.get(c, 0)) for c, v in s.n.items()}, t, s.P - .5 if P is None else P)
-        taken = self._new(names[1] or " and ".join(parts), {c: s[c] * v for c, v in parts.items()}, t if removed_T is None else removed_T + 273.15, (removed_P if removed_P is not None else s.P - .5))
+        rest = self._new(rest_name or f"{s.name} after {label.lower()}", {c: v * (1 - parts.get(c, 0)) for c, v in s.n.items()}, t, s.P - .5 if P is None else P)
+        taken = self._new(removed_name or " and ".join(parts), {c: s[c] * v for c, v in parts.items()}, t if removed_T is None else removed_T + 273.15, (removed_P if removed_P is not None else s.P - .5))
         duty = (rest.enthalpy() + taken.enthalpy() - s.enthalpy()) / 3.6e6
         self._unit(tag, {"psa": "psa", "membrane": "psa", "vessel": "vessel"}.get(kind, "column"), label, ins, [rest, taken], duty - power * taken.mass / 1e6, power * taken.mass / 1e6, by="cooling water", input=input, reboiler=heat * taken.mass / 3600)
-        return rest, taken
+        return Ends("separate", removed=taken, rest=rest)
 
     def compress(self, tag, stream, P, stages=None, efficiency=0.78, T_between=40.0, label="Compressor", name=None, input=None, cool_last=False):
         """Compress a gas to P in bar, in stages with cooling between them. Water that condenses between stages is taken out."""
@@ -670,7 +700,7 @@ class Plant:
                 rate = u.info.get("ghsv") or (8000 if u.info.get("fires") else 4000)
                 V = sum(s.total for s in u.ins) * 22.414 / rate
                 D = (4 * V / math.pi / 3) ** (1 / 3)
-                z.update(D=D, L=3 * D, basis=f"{rate:.0f} m³ of gas (0 °C) an hour for each m³ of catalyst", text=f"Ø{D:.1f} × {3 * D:.1f} m, {V:.3g} m³ of catalyst")
+                z.update(D=D, L=3 * D, basis=f"{rate:.0f} m³ of gas (0 °C) an hour for each m³ of catalyst", text=f"Ø{D:.1f} × {3 * D:.1f} m, {V:,.0f} m³ of catalyst" if V >= 100 else f"Ø{D:.1f} × {3 * D:.1f} m, {V:.3g} m³ of catalyst")
             elif u.kind in ("drum", "vessel", "column", "psa"):
                 rho = max(.05, sum(s.mass for s in u.ins) / 3600 / max(sum(s.volume for s in u.ins), 1e-9))
                 top = max(u.outs, key=lambda s: s.volume)
@@ -706,10 +736,10 @@ class Plant:
                 A = u.info["UA"] * (sum(s.total for s in u.ins) and self._k(u)) * 1000 / U
                 z.update(area=A, basis=f"{U} W/m²K, closest approach {u.info['near']:.0f} °C", D=min(2.5, max(.4, (A / 900) ** .5)), L=6.0, count=max(1, math.ceil(A / 5600)), text=f"{A:,.0f} m²")
             elif u.kind in ("compressor", "pump"):
-                z.update(D=max(.5, min(3, (u.power + .01) ** .33)), L=max(1, min(7, 2 * (u.power + .01) ** .33)), basis=f"{u.info.get('stages', 1)} stages" if u.kind == "compressor" else "70% efficiency", text=f"{u.power * 1000:.3g} kW" if u.power < 1 else f"{u.power:.3g} MW")
+                z.update(D=max(.5, min(3, (u.power + .01) ** .33)), L=max(1, min(7, 2 * (u.power + .01) ** .33)), basis=f"{u.info.get('stages', 1)} stages" if u.kind == "compressor" else "70% efficiency", text=f"{u.power * 1000:.3g} kW" if u.power < 1 else _MW(u.power))
             elif u.kind == "furnace":
                 Q = u.info["released"]
-                z.update(D=max(1, math.sqrt(Q) * .35), L=max(12, 3 * math.sqrt(Q)), basis="heat released by the fuel", text=f"{Q:.3g} MW fired")
+                z.update(D=max(1, math.sqrt(Q) * .35), L=max(12, 3 * math.sqrt(Q)), basis="heat released by the fuel", text=f"{_MW(Q)} fired")
 
     def _k(self, u):
         """How much the plant was scaled after the exchanger was worked out."""
@@ -1011,7 +1041,7 @@ class Plant:
             units.append({"id": f"in {s.number}", "kind": "feed", "label": s.end})
         for u in self.units:
             out = u.outs[0]
-            what = f"{out.T:.0f} °C, {out.P:.0f} bar" if u.kind in ("reactor", "heater", "cooler") else f"{u.power:.3g} MW" if u.kind == "compressor" else f"{u.power * 1000:.3g} kW" if u.kind == "pump" else ""
+            what = f"{out.T:.0f} °C, {out.P:.0f} bar" if u.kind in ("reactor", "heater", "cooler") else _MW(u.power) if u.kind == "compressor" else f"{u.power * 1000:.3g} kW" if u.kind == "pump" else ""
             units.append({"id": u.tag, "kind": "furnace" if u.kind == "furnace" else kinds.get(u.kind, u.kind), "label": u.label, **({"note": what, **({"input": u.input} if u.input else {})} if what else {})})
         for s in self.products:
             units.append({"id": f"out {s.number}", "kind": "product", "label": s.end})

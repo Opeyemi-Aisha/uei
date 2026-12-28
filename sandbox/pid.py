@@ -5,6 +5,7 @@ import textwrap
 import zipfile
 
 import uei
+from plants import _MW
 from sheets import Sheet
 
 SIZES = (1, 1.5, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 30, 36, 42, 48, 54, 60, 72)
@@ -226,7 +227,7 @@ def draw(p, title, per=3):
             act = f"{out.T:.0f} °C, {out.P:.0f} bar" if out.P > 3 else f"{out.T:.0f} °C, {out.P:.2f} bar"
             facts = [f"Size {z['text']}" if z.get("text") else "", f"Design {z['T']:.0f} °C, {z['P']:.0f} bar"]
             if abs(u.heat) > 1e-6 and u.kind in ("heater", "cooler"):
-                facts.insert(0, f"Duty {abs(u.heat):.3g} MW")
+                facts.insert(0, f"Duty {_MW(abs(u.heat))}")
             sheet.text(x, 278, u.tag, 3, "middle", bold=True, part=u.tag)
             sheet.text(x, 272, u.label[:34], 2, "middle", part=u.tag)
             sheet.text(x, 266.5, act, 1.9, "middle", layer="dim" if u.input else "text", input=u.input, part=u.tag)

@@ -208,13 +208,13 @@ uei.check("boiling heat of water at 100 °C", near(-plants.h_liquid("H2O", 373.1
 seen = {}
 def build(p):
     a = p.feed("Steam", {"H2O": 1}, 400, 40, 1000); a = p.heat("E-1", a, 40, dp=0); seen["steam"] = -p.units[-1].heat
-    b = p.feed("Wet gas", {"N2": .8, "H2O": .2}, 150, 2, 1000); b = p.heat("E-2", b, 40, dp=0); gas, water = p.flash("V-1", b, dp=0); seen["dew"] = gas.x("H2O")
+    b = p.feed("Wet gas", {"N2": .8, "H2O": .2}, 150, 2, 1000); b = p.heat("E-2", b, 40, dp=0); seen["dew"] = p.flash("V-1", b, dp=0).gas.x("H2O")
     c = p.feed("Air to compress", {"N2": .79, "O2": .21}, 25, 1, 1000); c = p.compress("K-1", c, 3, stages=1, efficiency=1); seen["hot"] = c.T
     f = p.feed("Fuel", {"CH4": 1}, 25, 1.5, 100); o = p.feed("Air", {"O2": 200, "N2": 752}, 25, 1.5, 952); f = p.reactor("R-1", [f, o], dp=0, species=["CH4", "O2", "N2", "CO2", "H2O", "CO", "H2", "NO"]); seen["flame"] = f.T
     w = p.feed("Gas", {"CO": 1, "H2O": 2}, 400, 20, 1000); w = p.reactor("R-2", w, T=400, reactions=["CO + H2O = CO2 + H2"], dp=0); seen["shift"] = w["CO2"] * w["H2"] / w["CO"] / w["H2O"]
     n = p.feed("Fresh gas", {"H2": 3, "N2": 1, "Ar": .02}, 40, 150, 1000); r = p.recycle("Loop", {"H2": 3000, "N2": 1000}, 40, 150)
-    m = p.reactor("R-3", p.mix("M-1", [n, r]), T=420, reactions=["N2 + 3 H2 = 2 NH3"], dp=0); seen["ammonia"] = 100 * m.x("NH3"); m = p.heat("E-3", m, -20, dp=0); m, liquid = p.flash("V-2", m, dp=0); p.product("Ammonia", liquid)
-    out, back = p.split("S-1", m, [.03, .97]); p.product("Purge", out); p.close("Loop", back)
+    m = p.reactor("R-3", p.mix("M-1", [n, r]), T=420, reactions=["N2 + 3 H2 = 2 NH3"], dp=0); seen["ammonia"] = 100 * m.x("NH3"); m = p.heat("E-3", m, -20, dp=0); x = p.flash("V-2", m, dp=0); p.product("Ammonia", x.liquid)
+    out, back = p.split("S-1", x.gas, [.03, .97]); p.product("Purge", out); p.close("Loop", back)
 p = uei.Plant("Test", build); p.report(); p.drawing(); p.show()
 uei.log(seen, p.rounds)
 from CoolProp.CoolProp import PropsSI
@@ -226,6 +226,12 @@ uei.check("flame of methane in air", bool(abs(seen["flame"] - 1950) < 30), str(s
 uei.check("shift constant at 400 °C", near(seen["shift"], 11.7, .12), str(seen["shift"]))
 s = p.stream("Purge"); uei.check("argon only leaves with the purge", near(s["Ar"], p.stream("Fresh gas")["Ar"], .001))
 uei.check("most of the gas becomes ammonia", bool(p.stream("Ammonia")["NH3"] > .85 * 2 * p.stream("Fresh gas")["N2"]))
+def mixed(p): a, b = p.separate("C-1", p.feed("Gas", {"H2": 1, "CO2": 1}, 40, 20), {"CO2": .9})
+def twice(p): g = p.feed("Gas", {"CH4": 1}, 40, 2); p.burn("F-1", [g], duty=1); p.product("Gas out", g)
+def idle(p, sc): p.product("Out", p.heat("E-1", p.feed("Gas", {"H2": 1}, 40, 20), 80))
+for made, more, word in ((mixed, {}, "x.removed and x.rest"), (twice, {}, "already goes to F-1"), (idle, {"sc": 2}, "never uses its setting sc")):
+    try: uei.Plant("Wrong", made, **more); uei.check(f"refused: {made.__name__}", False)
+    except ValueError as e: uei.check(f"refused: {made.__name__}", word in str(e), str(e))
 for wrong in ("CO + H2O = CO2", "CO + XX = CO2"):
     try: plants._reaction(wrong); uei.check("wrong reaction refused", False)
     except Exception as e: uei.check(f"refused: {wrong}", "balanced" in str(e) or "know" in str(e), str(e))
