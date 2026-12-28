@@ -381,6 +381,12 @@ def pick_model(chat):
             time.sleep(0.25)
 
 
+def only_the_simplest():
+    """Hours until a better model is back, when only the last of the list still answers today. Otherwise 0."""
+    waits = [resting.get(m, (0, "")) for m in MODELS[:-1]]
+    return max(1, round((min(w[0] for w in waits) - time.time()) / 3600)) if waits and all(w[1] == "day" and w[0] > time.time() for w in waits) else 0
+
+
 def for_model(messages, model):
     """The conversation as this model must receive it. Google signs what each model thought, and another model needs a stand-in for that."""
     out = []
@@ -519,6 +525,19 @@ def design_note(chat):
     return f'\n\n[The design in the workspace now: "{d["title"]}", version {chat["at_design"] + 1}. Values the person changed: {json.dumps(d["values"]) if d["values"] else "none"}. Its results: {d["summary"][:3500]}\nIts script:\n{d["code"][:40000]}\n]'
 
 
+def asked_for(words):
+    """The numbers that a person gave: those that are limits, such as "at least 90%", and all of them."""
+    number, value = r"(?<![\w.,])(\d[\d,]*(?:\.\d+)?)", lambda t: float(t.replace(",", ""))
+    limits = re.findall(r"(?:at least|at most|minimum(?: of)?|maximum(?: of)?|no more than|not more than|less than|more than|under|below|above|over|up to|within)\s+" + number, words, re.I)
+    return {value(t) for t in limits}, {value(t) for t in re.findall(number, words)}
+
+
+def numbers_in(done):
+    """The numbers that a design works with: its inputs, and what its checks say."""
+    out = {float(i[k]) for i in done["inputs"] for k in ("value", "first") if isinstance(i[k], (int, float))}
+    return out | {float(t.replace(",", "")) for s in done["show"] if s["kind"] == "check" for t in re.findall(r"\d[\d,]*(?:\.\d+)?", f'{s["name"]} {s["detail"]}')}
+
+
 def hollow_checks(code):
     """Checks that only compare values the person typed in, so they say nothing about the design."""
     try:
@@ -606,6 +625,13 @@ def carry_out(chat, name, given, tools, say):
             done["summary"] += "\nWarning: this design has no drawing and no 3D model. Add one."
         if done["ok"]:
             chat["unfinished"] = f"The design fails its own checks: {', '.join(bad)[:400]}." if bad else ""
+            if chat.get("fresh"):  # A new design must keep to the numbers that the person gave.
+                here, (limits, every) = numbers_in(done), asked_for(chat["turns"][-1]["ask"])
+                chat["met"] = chat.get("met", set()) | (every & here)
+                if lost := sorted((limits | chat["met"]) - here):
+                    lost = ", ".join(f"{v:g}" for v in lost)
+                    done["summary"] += f"\nNot finished: the person asked for {lost}, which this design no longer works to. Never lower or drop a requirement to make a check pass. Put it back and change the design itself, then call design again now."
+                    chat["unfinished"] += f" The design does not work to {lost}, which the person asked for."
             if hollow := hollow_checks(code or ""):
                 done["summary"] += f"\nNot finished: the check {', '.join(hollow)[:300]} only looks at a value that was typed in, not at a result, so it proves nothing. Compare a computed result with the requirement and call design again now."
                 chat["unfinished"] += f" The check {', '.join(hollow)[:300]} proves nothing, because it compares an input instead of a computed result."
@@ -660,6 +686,7 @@ def solve(chat, words, spot=""):
         turn = {"ask": words, "runs": [], "answer": ""}
         chat["turns"].append(turn)
         chat["unfinished"], fresh, sent_back = "", not current(chat), 0
+        chat["fresh"], chat["met"] = fresh, set()
         for _ in range(16):
             chat["live"] = ""
             reply, calls = ask_model(chat, messages, tools)
@@ -678,6 +705,11 @@ def solve(chat, words, spot=""):
                     continue
                 turn["answer"] = reply
                 say(kind="answer", text=reply)
+                more = re.sub(r"^The design fails its own checks: .*?\.(?=\s|$)", "", chat["unfinished"]).strip()  # Failed checks are shown anyway.
+                if fresh and more:
+                    say(kind="note", text=f"This design is not good enough yet, so do not use it. {more} Send \"try again\" to let UEI carry on.", bad=True)
+                if fresh and turn["runs"] and (hours := only_the_simplest()):
+                    say(kind="note", text=f"Today's free allowance of the better AI models is used up, so a simpler one did this work. The better ones are back in about {hours} hour{'s' if hours > 1 else ''}. It is worth asking again then.", bad=False)
                 return
             if reply:
                 say(kind="say", text=reply)

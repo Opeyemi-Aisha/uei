@@ -89,6 +89,19 @@ def build(p, P, purge):
     out, back = p.split("S-101", x.gas, [purge/100, 1-purge/100], label="Purge", names=["Purge gas", "Recycle gas"]); p.product("Purge gas", out)
     p.close("Loop gas", p.compress("K-102", back, P, label="Loop compressor")); p.scale(x.liquid, "CH3OH", n, "t/day")
 p = uei.Plant("Methanol plant", build, P=P, purge=purge); p.report(); p.drawing(); p.show(sweeps=[("Effect of the purge", "purge", [2, 4, 6, 10, 15], {"Synthesis gas, t/h": lambda q: q.stream("Synthesis gas").mass/1000}, "purge, %", "t/h")])
+  A pattern for reforming with carbon capture. Adapt the route, units and numbers to the problem, and never copy it where another route fits better:
+G = uei.input("Hydrogen product", 50.0, "MMSCFD", 1, 1000, "What it must do"); goal = uei.input("Carbon captured, at least", 90.0, "%", 50, 98, "What it must do"); T = uei.input("Reformer outlet", 1025.0, "°C", 900, 1100, "Reforming"); sc = uei.input("Steam to carbon", 1.2, "mol/mol", 0.6, 3, "Reforming"); P = uei.input("Reformer pressure", 35.0, "bar", 15, 60, "Reforming"); cap = uei.input("CO2 removed by the absorber", 98.0, "%", 85, 99.9, "Purification"); rec = uei.input("PSA recovery", 89.0, "%", 75, 95, "Purification")
+def build(p, T, sc, rec):
+    gas = p.feed("Natural gas", {"CH4": .94, "C2H6": .04, "CO2": .01, "N2": .01}, 25, P + 3, 1000); carbon = gas["CH4"] + 2 * gas["C2H6"]
+    s = p.mix("M-101", [gas, p.feed("Process steam", {"H2O": 1}, 380, P + 3, sc * carbon)], label="Feed mixer")
+    s = p.heat("H-101", s, 600, by="fired", label="Feed heater"); s = p.autothermal("R-101", s, T, input="reformer_outlet"); s = p.heat("E-101", s, 330, by="steam raising", label="Waste heat boiler")
+    s = p.reactor("R-102", [s, p.feed("Shift steam", {"H2O": 1}, 330, P + 3, .9 * carbon)], reactions=["CO + H2O = CO2 + H2"], approach=15, label="High temperature shift"); s = p.heat("E-102", s, 205, by="steam raising", label="Shift boiler", steam_bar=10)
+    s = p.reactor("R-103", s, reactions=["CO + H2O = CO2 + H2"], approach=10, label="Low temperature shift"); s = p.heat("E-103", s, 40, by="cooling water", label="Product cooler")
+    v = p.flash("V-101", s, label="Water knock-out"); p.product("Process water", v.liquid)
+    c = p.separate("C-101", v.gas, {"CO2": cap/100}, removed_P=1.8, heat=1.2, power=30, label="CO2 absorber", removed_name="CO2", rest_name="Raw hydrogen"); p.product("CO2 to storage", p.compress("K-101", c.removed, 150, label="CO2 compressor"))
+    a = p.separate("A-101", c.rest, {"H2": rec/100}, kind="psa", P=1.4, removed_P=P - 6, label="Hydrogen PSA", removed_name="Hydrogen", rest_name="Tail gas"); p.product("Hydrogen product", a.removed)
+    p.burn("F-101", [a.rest], makeup={"CH4": 1}); p.scale(a.removed, "H2", G, "MMSCFD")
+p = uei.Plant("Hydrogen plant", build, T=T, sc=sc, rec=rec); p.report(main=p.stream("Hydrogen product"), captured=p.stream("CO2 to storage"), capture=goal, purity=99.9); p.drawing(); p.show(sweeps=[("Effect of the reformer temperature", "T", [950, 975, 1000, 1025, 1050], {"Natural gas, MMSCFD": lambda q: q.stream("Natural gas").mmscfd}, "reformer outlet, °C", "MMSCFD")])
 A good design script with an engine is short: inputs, the engine, x.report(), x.drawing(...), x.show(). Always use the engine's own drawing, never draw it yourself. For anything else, build the same parts yourself with the tools above.
 
 THE PROGRAMS
