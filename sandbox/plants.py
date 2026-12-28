@@ -584,6 +584,9 @@ class Plant:
         ins, s = self._join(tag, stream)
         parts = {c: v for c, v in zip(_comp({k: 1 for k in removed}), removed.values())}
         uei._need(all(0 <= v <= 1 for v in parts.values()), f"the parts removed in {tag} must be between 0 and 1")
+        if kind == "psa" and "H2" in parts:
+            P = 1.4 if P is None else P
+            uei._need(removed_P is None or removed_P > max(P, .7 * s.P), f"{tag}: in a hydrogen PSA the hydrogen, x.removed, leaves at about the pressure of the feed ({s.P:.0f} bar) and the tail gas, x.rest, at 1.2 to 2 bar. Leave out removed_P and give P=1.4 for the tail gas")
         t = s._T if T is None else T + 273.15
         rest = self._new(rest_name or f"{s.name} after {label.lower()}", {c: v * (1 - parts.get(c, 0)) for c, v in s.n.items()}, t, s.P - .5 if P is None else P)
         taken = self._new(removed_name or " and ".join(parts), {c: s[c] * v for c, v in parts.items()}, t if removed_T is None else removed_T + 273.15, (removed_P if removed_P is not None else s.P - .5))

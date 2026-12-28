@@ -231,9 +231,10 @@ def twice(p): g = p.feed("Gas", {"CH4": 1}, 40, 2); p.burn("F-1", [g], duty=1); 
 def falling(p):
     x = p.flash("V-1", p.heat("E-1", p.mix("M-1", [p.feed("Gas", {"H2": 1, "H2O": 1}, 40, 20), p.recycle("Loop", {"H2": 10}, 40, 20)]), 30)); p.product("Water", x.liquid)
     out, back = p.split("S-1", x.gas, [.2, .8]); p.product("Out", out); p.close("Loop", back)
+def low(p): p.separate("A-1", p.feed("Gas", {"H2": 9, "CO": 1}, 40, 30), {"H2": .9}, kind="psa", removed_P=1.5)
 def unlit(p): p.product("Out", p.heat("H-1", p.feed("Gas", {"H2": 1}, 40, 20), 500, by="fired"))
 def idle(p, sc): p.product("Out", p.heat("E-1", p.feed("Gas", {"H2": 1}, 40, 20), 80))
-for made, more, word in ((mixed, {}, "x.removed and x.rest"), (twice, {}, "already goes to F-1"), (idle, {"sc": 2}, "never uses its setting sc"), (unlit, {}, "H-1 has no fuel"), (falling, {}, "p.compress or p.pump before p.close")):
+for made, more, word in ((mixed, {}, "x.removed and x.rest"), (twice, {}, "already goes to F-1"), (idle, {"sc": 2}, "never uses its setting sc"), (unlit, {}, "H-1 has no fuel"), (low, {}, "leaves at about the pressure of the feed"), (falling, {}, "p.compress or p.pump before p.close")):
     try: uei.Plant("Wrong", made, **more); uei.check(f"refused: {made.__name__}", False)
     except ValueError as e: uei.check(f"refused: {made.__name__}", word in str(e), str(e))
 for wrong in ("CO + H2O = CO2", "CO + XX = CO2"):
