@@ -7,6 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server
+import scripts
 
 CASES = {}
 CASES["CalculiX and Gmsh: cantilever bending"] = '''
@@ -200,6 +201,18 @@ t = uei.Frame(); t.node("A", 0); t.node("B", 4); t.node("C", 2, 2)
 for n, a, b in (("1", "A", "C"), ("2", "C", "B"), ("3", "A", "B")): t.member(n, a, b, "SHS 60x4", kind="tie")
 t.support("A"); t.support("B", "roller"); t.node_load("C", down=50e3); w = t.solve(strength={"imposed": 1.0}); uei.check("truss", abs(w.members["3"]["axial"]-25e3) < 1 and abs(w.members["1"]["axial"]+50e3/2**.5) < 1, str(w.members)); w.report()
 '''
+CASES["Plant simulator: heat recovery, own steam and three kinds of recycle"] = scripts.HYDROGEN.split("p.report(")[0] + """
+gas = p.stream("Natural gas"); uei.log(gas.mmscfd, [f.name for f in p.feeds])
+uei.check("every kilogram is accounted for", abs(sum(s.mass for s in p.feeds) / sum(s.mass for s in p.products) - 1) < 1e-4)
+uei.check("less gas than without recovery", 85 < gas.mmscfd < 96, f"{gas.mmscfd}")
+uei.check("steam is made, not bought", not any("team" in f.name for f in p.feeds))
+f = p.unit("S-103").outs; uei.check("fuel just meets the heater", f[0].total > 0 and f[1].total > 0 and abs(p.unit("F-101").info.get("extra", 0)) < 1e-6)
+uei.check("carbon captured", p.stream("CO2 to storage")["CO2"] / (gas["CH4"] + 2 * gas["C2H6"] + gas["CO2"]) > .95)
+"""
+VALUES = {"Plant simulator: a small purge typed as 0.5 stays 0.5": {"purge": .5}}
+CASES["Plant simulator: a small purge typed as 0.5 stays 0.5"] = scripts.METHANOL.replace('"Purge", 5, "%", 1, 30', '"Purge", 5, "%", 0.1, 30').split("p.report(")[0] + """
+uei.check("read as typed", purge == .5, str(purge)); uei.check("settles and balances", abs(sum(s.mass for s in p.feeds) / sum(s.mass for s in p.products) - 1) < 1e-4)
+"""
 CASES["Plant simulator: properties, equilibrium, combustion and a recycle"] = '''
 import numpy as np, plants
 near = lambda a, b, part=.01: bool(abs(a / b - 1) < part)
@@ -280,7 +293,7 @@ if __name__ == "__main__":
         if only not in name:
             continue
         start = time.time()
-        r = server.run_code(code)
+        r = server.run_code(code, values=VALUES.get(name))
         bad = not r["ok"] or any(s["kind"] == "check" and not s["passed"] for s in r["show"])
         failed += [name] if bad else []
         print(f"{'FAIL' if bad else 'pass'}  {name}  {time.time() - start:.1f} s  {[(u['name'], u['version']) for u in r['used']]}  files {[f['name'] for f in r['files']]}")

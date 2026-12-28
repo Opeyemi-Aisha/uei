@@ -223,6 +223,20 @@ def _MW(v):
     return f"{v:,.0f} MW" if abs(v) >= 100 else f"{v:.3g} MW"
 
 
+def _fire(streams, name="Flue gas", air_excess=0.10, T_air=25.0, T_stack=150.0, loss=0.02, P=1.05):
+    """Burn streams completely with air: the air, the flue gas, the useful heat in MW and the lower heating value in MW."""
+    a, H = {}, sum(s.enthalpy() for s in streams)
+    for s in streams:
+        for c, v in s.n.items():
+            for e, k in atoms(c).items():
+                a[e.upper()] = a.get(e.upper(), 0) + k * v
+    need = max(0.0, a.get("C", 0) + a.get("H", 0) / 4 + a.get("S", 0) - a.get("O", 0) / 2)
+    air = Stream("Combustion air", {"O2": need * (1 + air_excess), "N2": need * (1 + air_excess) * 79 / 21}, T_air + 273.15, 1.013)
+    flue = Stream(name, {"CO2": a.get("C", 0), "H2O": a.get("H", 0) / 2, "SO2": a.get("S", 0), "N2": a.get("N", 0) / 2 + air["N2"], "O2": air["O2"] - need, "Ar": a.get("AR", 0)}, T_stack + 273.15, P)
+    low = sum(s.lhv for s in streams)
+    return air, flue, (H + air.enthalpy() - flue.enthalpy()) / 3.6e6 - loss * low, low
+
+
 def _comp(given):
     if isinstance(given, str):
         given = {given: 1}
@@ -299,15 +313,17 @@ class Unit:
 
 
 class Plant:
+    _start = ({}, 1e-7)  # The recycles to begin with, and how exactly they must settle.
+
     def __init__(self, title, build, **settings):
         """build(p, **settings) calls the units of the plant p in order. Recycles are repeated until they settle."""
         used = {i.argval for i in dis.get_instructions(build) if isinstance(i.argval, (str, tuple))}
         used = {n for v in used for n in (v if isinstance(v, tuple) else (v,))} | set(build.__code__.co_cellvars)
         idle = [k for k in settings if k in build.__code__.co_varnames and k not in used]
         uei._need(not idle, f"the build function never uses its setting {', '.join(idle)}, so changing it would do nothing. Use it, for example to set a flow, or leave it out")
-        self.title, self.build, self.settings, self.held, self.rounds = title, build, settings, {}, 0
+        self.title, self.build, self.settings, self.held, self.exact = title, build, settings, dict(Plant._start[0]), Plant._start[1]
         past = []
-        for self.rounds in range(1, 161):
+        for self.rounds in range(1, 161):  # Each round uses what came back in the round before.
             self.units, self.streams, self.closed, self.goal, self.tags = [], [], {}, None, set()
             self.result = build(self, **settings)
             open_ends = [k for k in self.held if k not in self.closed]
@@ -318,15 +334,18 @@ class Plant:
             for k, s in self.closed.items():
                 old = self.held[k]
                 worst = max(worst, max((abs(s[c] - old[c]) for c in {*s.n, *old.n}), default=0) / max(s.total, 1e-9), abs(s._T - old._T) / 1e4)
-            if worst < 1e-7:
+            if worst < self.exact:
                 break
             for k, s in self.closed.items():
                 falls = [b[k].P - a[k].P for a, b in past[-3:]] + [s.P - self.held[k].P]
                 uei._need(len(falls) < 4 or max(falls) > -1e-3, f'the recycle "{k}" comes back at a lower pressure than it left, every time round. Put p.compress or p.pump before p.close, up to the pressure of the unit it enters')
             past.append(({k: self.held[k] for k in self.closed}, dict(self.closed)))
-            self.held = self._next(past[-5:])
+            self.held = self._next(past[-6:])
         else:
             raise RuntimeError(f"the recycles did not settle after {self.rounds} rounds. A purge that is too small is the usual reason")
+        for u in self.units:
+            if u.kind == "exchanger":
+                self._along(u)
         cold = [u for u in self.units if u.by == "fired" and u.heat > 0 and not u.info.get("fuelled")]
         spare = sum(u.info["asked"] for u in self.units if u.kind == "furnace") - sum(u.heat for u in self.units if u.info.get("fuelled"))
         uei._need(not cold or spare >= .999 * sum(u.heat for u in cold), f"the fired heater {', '.join(u.tag for u in cold)} has no fuel. Add {cold[0].tag if cold else ''} to the duty of p.burn, or leave duty out so that it covers every fired heater before it")
@@ -354,20 +373,24 @@ class Plant:
 
     @staticmethod
     def _next(past):
-        """Anderson acceleration of the recycle streams, kept positive."""
-        out = {}
-        for k in past[-1][1]:
-            names = sorted({c for a, b in past for c in (*a[k].n, *b[k].n)})
-            X = np.array([[a[k][c] for c in names] for a, _ in past]).reshape(len(past), -1)
-            G = np.array([[b[k][c] for c in names] for _, b in past]).reshape(len(past), -1)
-            new, last = G[-1], past[-1][1][k]
-            if len(past) > 2:
-                F = G - X
-                g, *_ = np.linalg.lstsq((F[1:] - F[:-1]).T, F[-1], rcond=1e-10)
-                fast = G[-1] - (G[1:] - G[:-1]).T @ g
-                if np.isfinite(fast).all() and (fast > -1e-9).all() and fast.sum() < 5 * G[-1].sum():
-                    new = np.maximum(fast, 0)
-            out[k] = Stream(last.name, dict(zip(names, new)), last._T, last.P, last.wet)
+        """Anderson acceleration of all recycles together, flows and temperatures, kept within reason."""
+        names = {k: sorted({c for a, b in past for c in (*a[k].n, *b[k].n)}) for k in past[-1][1]}
+        size = {k: max(past[-1][1][k].total, 1e-9) for k in names}
+        line = lambda state: np.array([v for k in names for v in (*(state[k][c] / size[k] for c in names[k]), state[k]._T / 300)])
+        X, G = np.array([line(a) for a, _ in past]), np.array([line(b) for _, b in past])
+        new = G[-1]
+        if len(past) > 2:
+            F = G - X
+            g, *_ = np.linalg.lstsq((F[1:] - F[:-1]).T, F[-1], rcond=1e-9)
+            fast = G[-1] - (G[1:] - G[:-1]).T @ g
+            if np.isfinite(fast).all() and (fast > -.02).all() and (np.abs(fast - G[-1]) < 3).all():
+                new = np.maximum(fast, 0)
+        out, at = {}, 0
+        for k, cs in names.items():
+            last, part = past[-1][1][k], new[at:at + len(cs) + 1]
+            at += len(cs) + 1
+            T = part[-1] * 300 if abs(part[-1] * 300 - last._T) < 150 else last._T
+            out[k] = Stream(last.name, dict(zip(cs, part[:-1] * size[k])), T, last.P, last.wet)
         return out
 
     # ---------- Bookkeeping ----------
@@ -461,15 +484,16 @@ class Plant:
         return outs
 
     def heat(self, tag, stream, T, by=None, dp=0.3, label=None, name=None, input=None, steam_bar=None):
-        """Bring a stream to a temperature in °C. by = "fired", "steam", "electric" for heating, "steam raising", "cooling water", "air" or "chilled" for cooling."""
+        """Bring a stream to a temperature in °C. by = "fired", "steam", "electric" for heating, "steam raising", "reboiler" (the heat boils the solvent of a column), "cooling water", "air" or "chilled" for cooling."""
         ins, s = self._join(tag, stream)
         out = self._new(name or s.name, s.n, T + 273.15, s.P - dp)
         duty = (out.enthalpy() - s.enthalpy()) / 3.6e6
         uei._need(not (by == "steam" and duty > 0 and T > 320), f'{tag}: steam cannot heat a stream to {T:.0f} °C. Use by="fired", or p.exchange with a hotter stream')
+        uei._need(by != "reboiler" or (duty < 0 and T >= 125), f'{tag}: a reboiler needs gas that is cooled to 125 °C or more, because the solvent boils at about 120 °C')
         if by is None:
             by = ("steam" if T < 230 else "fired") if duty > 0 else "steam raising" if T > 170 else "cooling water"
         kind = "heater" if duty >= 0 else "cooler"
-        label = label or {"fired": "Fired heater", "steam": "Steam heater", "electric": "Electric heater", "steam raising": "Waste heat boiler", "cooling water": "Water cooler", "air": "Air cooler", "chilled": "Chiller"}.get(by, "Heater")
+        label = label or {"fired": "Fired heater", "steam": "Steam heater", "electric": "Electric heater", "steam raising": "Waste heat boiler", "reboiler": "Solvent reboiler", "cooling water": "Water cooler", "air": "Air cooler", "chilled": "Chiller"}.get(by, "Heater")
         self._unit(tag, kind, label, ins, [out], duty, by=by, input=input, steam_bar=steam_bar or (40 if s.T > 270 else 10 if s.T > 200 else 4))
         return out
 
@@ -487,19 +511,21 @@ class Plant:
             b._T = cold_out + 273.15
             Q = b.enthalpy() - cold.enthalpy()
             a = a.warmed(hot.enthalpy() - Q)
-        near, UA, H, C = math.inf, 0.0, [], []
-        for k in range(13):  # Compare the two sides all along the exchanger, not only at its ends.
-            H.append(a.warmed(a.enthalpy() + Q * k / 12)._T)
-            C.append(b.warmed(b.enthalpy() - Q * (12 - k) / 12)._T)
-        gaps = [h - c for h, c in zip(H, C)]
-        near = min(gaps)
-        uei._need(Q > 0 and near > 1, f"{tag} cannot work: the hot side ({hot.T:.0f} to {a.T:.0f} °C) must stay hotter than the cold side ({cold.T:.0f} to {b.T:.0f} °C) everywhere. The smallest difference would be {near:.0f} °C")
-        for g, h in zip(gaps, gaps[1:]):
-            UA += Q / 12 / 3600 / ((g - h) / math.log(g / h) if abs(g - h) > 1e-6 else g)
         self.streams += [a, b]
-        self._unit(tag, "exchanger", label, [hot, cold], [a, b], 0.0, input=input, duty=Q / 3.6e6, near=near, UA=UA)
+        self._unit(tag, "exchanger", label, [hot, cold], [a, b], 0.0, input=input, duty=Q / 3.6e6)
         self.units[-1].info["duty_of"] = (hot, a)
         return Ends("exchange", hot=a, cold=b)
+
+    @staticmethod
+    def _along(u):
+        """Compare the two sides all along an exchanger, not only at its ends. Done once, when the recycles have settled."""
+        (hot, cold), (a, b), Q = u.ins, u.outs, u.info["duty"] * 3.6e6
+        H = [a.warmed(a.enthalpy() + Q * k / 12)._T for k in range(13)]
+        C = [b.warmed(b.enthalpy() - Q * (12 - k) / 12)._T for k in range(13)]
+        gaps = [h - c for h, c in zip(H, C)]
+        near = min(gaps)
+        uei._need(Q > 0 and near > 1, f"{u.tag} cannot work: the hot side ({hot.T:.0f} to {a.T:.0f} °C) must stay hotter than the cold side ({cold.T:.0f} to {b.T:.0f} °C) everywhere. The smallest difference would be {near:.0f} °C")
+        u.info.update(near=near, UA=sum(Q / 12 / 3600 / ((g - h) / math.log(g / h) if abs(g - h) > 1e-6 else g) for g, h in zip(gaps, gaps[1:])))
 
     def reactor(self, tag, feed, T=None, reactions=None, conversion=None, approach=0.0, dp=0.5, species=None, label="Reactor", name=None, ghsv=None, input=None):
         """T in °C, or None for a reactor without heating or cooling. With reactions such as ["CO + H2O = CO2 + H2"] only these go to
@@ -644,6 +670,15 @@ class Plant:
         self._unit(tag, "valve", label, [stream], [out])
         return out
 
+    def share_fuel(self, tag, stream, label="Fuel gas splitter", fuel_name="Fuel gas", rest_name=None):
+        """Part a fuel gas in two: x.fuel, exactly what p.burn needs for the fired heaters so far, and x.rest, which is free to be recycled."""
+        duty = sum(u.heat for u in self.units if u.by == "fired" and u.heat > 0 and not u.info.get("fuelled"))
+        uei._need(duty > 0, f"{tag}: there is no fired heater before it that needs fuel")
+        part = min(1.0, duty / max(_fire([stream])[2], 1e-9))
+        fuel, rest = [self._new(n or f"{stream.name} left over", {c: v * k for c, v in stream.n.items()}, stream._T, stream.P, stream.wet) for n, k in ((fuel_name, part), (rest_name, 1 - part))]
+        self._unit(tag, "splitter", label, [stream], [fuel, rest])
+        return Ends("share_fuel", fuel=fuel, rest=rest)
+
     def burn(self, tag, fuels, duty=None, makeup=None, makeup_name="Fuel gas make-up", air_excess=0.10, T_air=25.0, T_stack=150.0, loss=0.02, P=1.05, label="Burners and stack", name="Flue gas"):
         """Burn fuels with air for the heat of fired heaters. duty is a list of the tags of those heaters, or None for all of them so far, or MW.
         makeup is the composition of extra fuel, which is added only as needed. Heat that is left over raises steam."""
@@ -657,20 +692,7 @@ class Plant:
             for u in self.units:
                 if u.tag in tags:
                     u.info["fuelled"] = tag
-        def fire(streams):
-            n, H = {}, sum(s.enthalpy() for s in streams)
-            for s in streams:
-                for c, v in s.n.items():
-                    n[c] = n.get(c, 0) + v
-            a = {}
-            for c, v in n.items():
-                for e, k in atoms(c).items():
-                    a[e.upper()] = a.get(e.upper(), 0) + k * v
-            need = max(0.0, a.get("C", 0) + a.get("H", 0) / 4 + a.get("S", 0) - a.get("O", 0) / 2)
-            air = Stream("Combustion air", {"O2": need * (1 + air_excess), "N2": need * (1 + air_excess) * 79 / 21}, T_air + 273.15, 1.013)
-            flue = Stream(name, {"CO2": a.get("C", 0), "H2O": a.get("H", 0) / 2, "SO2": a.get("S", 0), "N2": a.get("N", 0) / 2 + air["N2"], "O2": air["O2"] - need, "Ar": a.get("AR", 0)}, T_stack + 273.15, P)
-            low = sum(s.lhv for s in streams)
-            return air, flue, (H + air.enthalpy() - flue.enthalpy()) / 3.6e6 - loss * low, low
+        fire = lambda streams: _fire(streams, name, air_excess, T_air, T_stack, loss, P)
         got = fire(fuels)[2] if fuels else 0.0
         if got < duty - 1e-9:
             uei._need(makeup, f"{tag}: the fuels give {got:.3g} MW of the {duty:.3g} MW needed. Give makeup, such as {{'CH4': 1}}")
@@ -779,6 +801,8 @@ class Plant:
                     P = u.info.get("steam_bar") or 10
                     gain = (PropsSI("H", "P", P * 1e5, "Q", 1, "Water") - PropsSI("H", "T", 378.15, "P", P * 1e5 + 1e5, "Water")) / 1000
                     rows.append((u, f"Steam raised at {P:.0f} bar", Q, -Q * 3600 / gain, "t/h"))
+                elif u.by == "reboiler":
+                    rows.append((u, "Heat given to the solvent reboiler", Q, -Q, "MW"))
                 elif u.by == "steam":
                     rows.append((u, "Steam used for heating", Q, Q * 3600 / 2000, "t/h"))
                 elif Q < 0 and u.by != "chilled":
@@ -790,6 +814,45 @@ class Plant:
             if u.power > 1e-9:
                 rows.append((u, "Electric power", u.power, u.power * 1000, "kW"))
         return rows
+
+    def heat_use(self):
+        """Where the heat of the plant goes: what it uses again, what is left over and what is lost."""
+        from CoolProp.CoolProp import PropsSI
+        num = lambda v: float(f"{v:.4g}") if abs(v) > 1e-6 else 0.0
+        passed = sum(u.info.get("now", 0) for u in self.units if u.kind == "exchanger")
+        given = -sum(u.heat for u in self.units if u.by == "reboiler")
+        boilers = sorted(((u.info.get("steam_bar") or 10, -u.heat) for u in self.units if u.by == "steam raising" and u.heat < 0))
+        raised, boil = sum(q for _, q in boilers), sum(u.info.get("reboiler", 0) for u in self.units)
+        wanted = max(0.0, boil - given) + sum(u.heat for u in self.units if u.by == "steam" and u.heat > 0)
+        used, left, power = min(raised, wanted), wanted, 0.0
+        for P, q in boilers:  # The steam of the lowest pressure is used first. The rest could drive a turbine.
+            spare = max(0.0, q - left)
+            left = max(0.0, left - q)
+            if P > 1:
+                h, s = PropsSI("H", "P", P * 1e5, "Q", 1, "Water"), PropsSI("S", "P", P * 1e5, "Q", 1, "Water")
+                power += spare * .8 * (h - PropsSI("H", "P", 1e4, "S", s, "Water")) / (h - PropsSI("H", "T", 318.15, "Q", 0, "Water"))
+        cooled = -sum(u.heat for u in self.units if u.heat < 0 and u.by in ("cooling water", "air")) + boil
+        fires = [u for u in self.units if u.kind == "furnace"]
+        stack = sum(s.energy for u in fires for s in u.outs) + sum(u.info["lost"] * u.info["released"] for u in fires)
+        rows = [["Used again", "Passed from hot to cold streams in exchangers", num(passed)], ["Used again", "Given straight to the solvent reboiler", num(min(given, boil) if boil else given)], ["Used again", "Raised as steam and used in the plant", num(used)],
+                ["Left over", "Raised as steam that the plant does not need", num(raised - used)], ["Left over", "Fuel heat that no heater needs", num(sum(u.info["surplus"] for u in fires))],
+                ["Lost", "To cooling water and air", num(cooled)], ["Lost", "Up the stack and from hot surfaces", num(stack)]]
+        rows = [r for r in rows if r[2]]
+        if wanted - used > .001 * max(wanted, 1e-9) and wanted > 0:
+            rows.append(["Bought", "Steam that must come from outside", num(wanted - used)])
+        again = passed + min(given, boil or given) + used
+        if again > 0:
+            uei.result("Heat used again inside the plant", num(again), "MW")
+        gone = sum(s.lhv for s in self.feeds)
+        if gone > 0 and self.main.lhv > 0:
+            uei.result(f"Energy of the feeds that ends up in {self.main.name}", num(100 * self.main.lhv / gone), "% (LHV)")
+        if rows:
+            uei.table("Where the heat goes", ["", "Heat", "MW"], rows, tab="balance")
+        if power > .01:
+            uei.assume(f"The steam left over could make about {power:.3g} MW of electricity in a steam turbine. That turbine is not in this design")
+        if any(s.x("O2") > .9 for s in self.feeds):
+            ox = sum(s.mass for s in self.feeds if s.x("O2") > .9)
+            uei.assume(f"Oxygen comes over the fence. Making it takes roughly {ox * .35 / 1e6:.2g} MW of electricity (about 350 kWh a tonne), which is not in the power of this plant")
 
     def balance(self):
         """Overall closures: mass, each element, and energy, as parts of what goes in."""
@@ -881,6 +944,7 @@ class Plant:
         use = self.utilities()
         if use:
             uei.table("Utilities", ["Unit", "Utility", "Heat or power, MW", "Amount", "Unit of amount"], [[u.tag, what, num(q), num(a), w] for u, what, q, a, w in use], tab="balance")
+        self.heat_use()
         uei.table("Equipment list", ["Tag", "Equipment", "First size", "Design °C", "Design bar", "Sized by"], [[u.tag, u.label, u.size.get("text", ""), round(u.size["T"]), num(u.size["P"], 3), u.size.get("basis", "")] for u in self.units], tab="equipment")
         uei.step("Enthalpy of every stream", "NASA data for each substance, with boiling and condensing from CoolProp", f"{len(real)} streams")
         uei.step("Chemical equilibrium", "lowest Gibbs energy, solved by Cantera " + ct.__version__, f"{sum(u.kind == 'reactor' for u in self.units)} reactors")
@@ -910,7 +974,9 @@ class Plant:
             else:
                 want = max(line[0].n, key=line[0].n.get)
                 carry = lambda x: x.lhv + 1e-6 * x.mass
-                s = max((x for x in u.ins if x.role != "recycle"), key=carry, default=None)
+                s = max((x for x in u.ins if x.role != "recycle"), key=carry, default=u.ins[0])
+            if s and s.role == "recycle":  # Go on from where the recycle came back.
+                s = next(x for x in self.streams if x.role == "return" and x.joins is s)
         return line[::-1]
 
     def show(self, sweeps=()):
@@ -932,10 +998,13 @@ class Plant:
             good = []
             for v in values:
                 try:
+                    Plant._start = (self.held, 1e-5)  # A sweep starts from this plant, which saves most of the rounds.
                     q = Plant(self.title, self.build, **{**self.settings, setting: v})
                     got = {k: float(f(q)) for k, f in outputs.items()}
                 except (ValueError, RuntimeError):
                     continue  # This value cannot work, so the curve has no point there.
+                finally:
+                    Plant._start = ({}, 1e-7)
                 good.append(v)
                 for k in outputs:
                     found[k].append(got[k])
@@ -950,6 +1019,10 @@ class Plant:
             pairs = [(u.ins[0], u.outs[0])] if u.kind in ("heater", "cooler") and len(u.ins) == 1 else [(u.ins[0], u.outs[0]), (u.ins[1], u.outs[1])] if u.kind == "exchanger" else []
             for a, b in pairs:
                 steps = np.linspace(a._T, b._T, 17)
+                if a.x("H2O") > .97:  # Water boils or condenses at one temperature.
+                    boil = brentq(lambda t: psat("H2O", t) - (a.P + b.P) / 2, 280, 646)
+                    if min(a._T, b._T) < boil < max(a._T, b._T):
+                        steps = np.unique(np.concatenate([steps, [boil - .2, boil + .2]]))[::1 if b._T > a._T else -1]
                 body = Stream("", a.n, a._T, (a.P + b.P) / 2)
                 H = np.array([body.enthalpy(t) for t in steps]) / 3.6e6
                 (hot if b._T < a._T else cold).append((steps, H))
@@ -1059,24 +1132,85 @@ class Plant:
         self.pid(title)
 
     def flow(self, title=None):
-        kinds = {"drum": "vessel", "psa": "filter", "vessel": "vessel"}
+        """The process flow diagram. A large plant, or one with several recycles, is drawn as a main line and its services."""
+        if len(self.units) > 14 or sum(s.role == "return" for s in self.real) > 1:
+            return self._long_flow(title or self.title)
         units, streams = [], []
         for s in self.feeds:
             units.append({"id": f"in {s.number}", "kind": "feed", "label": s.end})
         for u in self.units:
-            out = u.outs[0]
-            what = f"{out.T:.0f} °C, {out.P:.0f} bar" if u.kind in ("reactor", "heater", "cooler") else _MW(u.power) if u.kind == "compressor" else f"{u.power * 1000:.3g} kW" if u.kind == "pump" else ""
-            units.append({"id": u.tag, "kind": "furnace" if u.kind == "furnace" else kinds.get(u.kind, u.kind), "label": u.label, **({"note": what, **({"input": u.input} if u.input else {})} if what else {})})
+            units.append({"id": u.tag, **self._drawn(u)})
         for s in self.products:
             units.append({"id": f"out {s.number}", "kind": "product", "label": s.end})
         for s in self.real:
-            if s.role == "recycle":
-                continue  # Drawn once, from where it leaves to where it returns.
             a = s.source or f"in {s.number}"
             b = f"out {s.number}" if s.role == "product" else s.joins.goes if s.role == "return" else s.goes
             if a and b and b != "recycle":
                 streams.append({"id": str(s.number), "from": a, "to": b, "tone": "hot" if s.T > 250 else "cold" if s.vapour < .5 else None})
         uei.flowsheet(f"{title or self.title}, process flow diagram", units, streams, notes=["Numbers in the diamonds are the streams of the stream table."])
+
+    @staticmethod
+    def _drawn(u):
+        """How a unit appears on the flow diagram."""
+        out = u.outs[0]
+        what = f"{out.T:.0f} °C, {out.P:.0f} bar" if u.kind in ("reactor", "heater", "cooler", "exchanger") else _MW(u.power) if u.kind == "compressor" else f"{u.power * 1000:.3g} kW" if u.kind == "pump" else ""
+        return {"kind": {"drum": "vessel", "psa": "filter"}.get(u.kind, u.kind), "label": u.label, **({"note": what, **({"input": u.input} if u.input else {})} if what else {})}
+
+    def _long_flow(self, title, wide=5, deep=3):
+        """Units in rows, read like text. What comes from or goes to somewhere else is marked with where."""
+        from sheets import UNITS, Sheet, _symbol
+        find = {u.tag: u for u in self.units}
+        line = list(dict.fromkeys(s.source for s in self.path() if s.source))
+        rest = [u.tag for u in self.units if u.tag not in line]
+        size = wide * deep
+        pages = [p[k:k + size] for p in (line, rest) for k in range(0, len(p), size)]
+        sheet_of = {t: n for n, p in enumerate(pages, 1) for t in p}
+        goes = lambda s: None if s.role == "product" else s.joins.goes if s.role == "return" else s.goes
+        for n, page in enumerate(pages, 1):
+            what = "main line" if n <= math.ceil(len(line) / size) else "services"
+            d = Sheet(f"{title}, flow diagram {n} of {len(pages)}: {what}" if len(pages) > 1 else f"{title}, process flow diagram")
+            at = {t: (57 + 74 * (k % wide), 240 - 82 * (k // wide)) for k, t in enumerate(page)}
+            half = {t: [v * .42 for v in UNITS[self._drawn(find[t])["kind"]][:2]] for t in page}
+            place = lambda t: f"{t}, sheet {sheet_of[t]}" if sheet_of[t] != n else t
+            def mark(s, x, y):
+                w = 3.8 + len(str(s.number)) * .8
+                d.poly([(x - w, y), (x, y + 3.8), (x + w, y), (x, y - 3.8)], "thin", "butter", part=str(s.number))
+                d.text(x, y - 1.1, str(s.number), 2.1, "middle", part=str(s.number))
+            tone = lambda s: "hot" if s.T > 250 else "cold" if s.vapour < .5 else "pipe"
+            joined = set()
+            for a, b in zip(page, page[1:]):  # The line from each unit to the next one.
+                s = next((s for s in self.real if s.source == a and goes(s) == b), None)
+                if s is None:
+                    continue
+                joined.add(s.number)
+                (x, y), (X, Y) = at[a], at[b]
+                if y == Y:
+                    d.arrow(x + half[a][0], y, X - half[b][0], Y, tone(s))
+                    mark(s, (x + half[a][0] + X - half[b][0]) / 2, y)
+                else:
+                    right, left, mid = x + half[a][0] + 6, X - half[b][0] - 11, Y + 41
+                    d.poly([(x + half[a][0], y), (right, y), (right, mid), (left, mid), (left, Y), (X - half[b][0] - 5, Y)], tone(s), closed=False)
+                    d.arrow(X - half[b][0] - 5, Y, X - half[b][0], Y, tone(s))
+                    mark(s, (right + left) / 2, mid)
+            for t in page:
+                (x, y), (w, h), u = at[t], half[t], find[t]
+                for k, s in enumerate(s for s in self.real if goes(s) == t and s.number not in joined):
+                    high, drop = y + h + 9 + 9 * k, x - 2.5 * k + 1
+                    d.poly([(x - 42, high), (drop, high), (drop, y + h + 4)], tone(s), closed=False)
+                    d.arrow(drop, y + h + 4, drop, y + h * (.55 if u.kind == "mixer" else 1), tone(s))
+                    mark(s, x - 5.5 - 2.5 * k, high)
+                    d.text(x - 42, high + 1.4, f"From {place(s.source)}" if s.source else s.end, 2.2, bold=not s.source, part=s.end or s.name)
+                for k, s in enumerate(s for s in self.real if s.source == t and s.number not in joined):
+                    low, side = y - 13 - 10 * k, x + w + 5 - 2 * k
+                    start = y - h * (.3 + .25 * k)
+                    d.poly([(x + w, start), (side, start), (side, low), (side + 25, low)], tone(s), closed=False)
+                    d.arrow(side + 25, low, side + 30, low, tone(s))
+                    mark(s, side + 9, low)
+                    to = goes(s)
+                    d.text(side + 15, low + 1.4, f"To {place(to)}" if to else s.end, 2.2, bold=not to, part=s.end or s.name)
+                _symbol(d, {"id": t, **self._drawn(u)}, (x, y), (2 * w, 2 * h), .84, .85, 17)
+            d.note("Numbers in the diamonds are the streams of the stream table.")
+            d.done()
 
     def pid(self, title=None, per=3):
         from pid import draw

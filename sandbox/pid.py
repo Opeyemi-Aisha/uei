@@ -290,12 +290,18 @@ def draw(p, title, per=3):
                 sheet.text(right + 2 if y == MID else end, y + 2 if y == MID else y + 5, code, 1.6, part=code)
             low = [s for s in outs if s is not first]
             for j, s in enumerate(low):
-                code, wet = lines[s.number][0], s.vapour < .5 or u.kind in ("column", "psa", "exchanger")
+                code, wet = lines[s.number][0], s.vapour < .5 or u.kind in ("column", "psa", "exchanger", "splitter")
                 if wet:
                     y, sx = 92 - 16 * j, x + 3 * j
                     g.flow((sx, foot if u.kind != "exchanger" else MID - h * .4), (sx, y), (x + 28, y), part=code)
                     g.flag(x + 28, y, goes(s), s.end or s.name, False, part=s.end or s.name)
                     sheet.text(sx + 1.5, y + 2, code, 1.6, part=code)
+                    if u.kind == "splitter":  # A side stream, such as a purge, is held by its own valve.
+                        k = loop()
+                        at = g.valve(sx, y + 22, up=True, tag=f"FV-{k}")
+                        tag = g.bubble(sx + 30, y + 22, "FIC", k)
+                        g.signal((sx + 24.8, y + 22), at)
+                        note(tag, f"Flow of {s.end or s.name}", f"moves FV-{k}")
                     if u.kind in ("drum", "column", "vessel", "compressor"):
                         k = loop()
                         at = g.valve(sx, y + 14, up=True, tag=f"LV-{k}", side=-1)
@@ -309,19 +315,13 @@ def draw(p, title, per=3):
                     g.flow((x + 3, top), (x + 3, y), (x + 20, y), part=code)
                     g.flag(x + 20, y, goes(s), s.end or s.name, False, part=s.end or s.name)
                     sheet.text(x + 4.5, y - 14, code, 1.6, part=code)
-                    if u.kind == "splitter":  # A side stream, such as a purge, is held by its own valve.
-                        k = loop()
-                        at = g.valve(x + 3, y - 34, up=True, tag=f"FV-{k}")
-                        tag = g.bubble(x + 33, y - 34, "FIC", k)
-                        g.signal((x + 27.8, y - 34), at)
-                        note(tag, f"Flow of {s.end or s.name}", f"moves FV-{k}")
 
             # Control, trips and relief, by the kind of equipment.
             if u.kind in ("heater", "cooler"):
                 k, bx = loop(), right + 15
                 tag = g.bubble(bx, MID + 16, "TIC", k)
                 g.line((bx, MID), (bx, MID + 10.8), layer="thin")
-                inn, back, what = {"fired": ("Fuel gas", None, "fuel"), "steam": ("LP steam", "Condensate", "steam"), "steam raising": ("BFW", "Steam", "bypass"), "cooling water": ("CWS", "CWR", "water"), "chilled": ("Refrigerant", "Return", "refrigerant"), "electric": ("Power", None, "power"), "air": ("Air", None, "fan speed")}.get(u.by, ("Utility", None, "utility"))
+                inn, back, what = {"fired": ("Fuel gas", None, "fuel"), "steam": ("LP steam", "Condensate", "steam"), "steam raising": ("BFW", "Steam", "bypass"), "reboiler": ("Solvent", "To stripper", "solvent"), "cooling water": ("CWS", "CWR", "water"), "chilled": ("Refrigerant", "Return", "refrigerant"), "electric": ("Power", None, "power"), "air": ("Air", None, "fan speed")}.get(u.by, ("Utility", None, "utility"))
                 g.flow((x - 7, 100), (x - 7, foot + (1.3 if u.by != "fired" else 0)))
                 sheet.text(x - 9, 95, inn, 1.9, "middle")
                 if back:

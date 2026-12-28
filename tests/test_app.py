@@ -20,7 +20,7 @@ import scripts
 seen, limited = [], [0]
 DESIGNS = {"cool": ("Process water cooler", scripts.COOLER, ["Process", "Mechanical"], ["Work out the heat to move", "Size the exchanger", "Check it with a second method", "Draw it"], "The cooler is a **387 mm shell with 192 tubes**. It moves 1.5 MW with 24% spare area.\n\nTry longer tubes for a slimmer shell."),
            "warehouse": ("Warehouse portal frame", scripts.PORTAL, ["Structural"], ["Set out the frame", "Find the lightest steel sizes", "Check with CalculiX"], "The frame works with HEA 220 columns and IPE 300 rafters."),
-           "hydrogen": ("Blue hydrogen plant", scripts.HYDROGEN, ["Process", "Chemical"], ["Balance the plant", "Draw the flow diagram"], "The plant needs about 104 MMSCFD of natural gas and captures 92% of the carbon."),
+           "hydrogen": ("Blue hydrogen plant", scripts.HYDROGEN, ["Process", "Chemical"], ["Balance the plant", "Draw the flow diagram"], "The plant needs about 92 MMSCFD of natural gas and captures 98% of the carbon. It makes its own steam."),
            "bracket": ("Wall bracket", scripts.BRACKET, ["Mechanical"], ["Find the lightest safe bracket"], "The bracket is safe."),
            "plate": ("Tension plate", scripts.PUMPBASE, ["Mechanical"], ["Model the plate"], "The stress peaks at the edge of the hole.")}
 

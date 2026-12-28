@@ -166,7 +166,9 @@ def input(name, value, unit="", low=None, high=None, *more, group=None, choices=
             value = next((c for c in choices if str(c) == str(given)), value)
         elif isinstance(value, (int, float)):
             try:
-                value = type(first)(float(given)) if float(given) == float(given) else value
+                new = float(given)
+                if new == new:  # A whole number may become a part of one, unless it counts things.
+                    value = new if isinstance(first, float) or (unit and not new.is_integer()) else type(first)(round(new))
             except (TypeError, ValueError):
                 pass
         else:
