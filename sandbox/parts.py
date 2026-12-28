@@ -236,6 +236,8 @@ HELD,1,3
     def report(self, safety=1.5, movement=None, refine=True):
         """Results, checks and assumptions. safety is the factor wanted on yield, movement the largest movement allowed in m."""
         uei._need(self.result, "call solve first")
+        if getattr(self, "plate", None):
+            uei.result("Plate thickness", self.plate, "mm")
         uei.result("Highest stress", round(self.stress / 1e6, 1), "MPa")
         uei.result("Safety factor", round(self.safety, 2))
         uei.result("Largest movement", float(f"{self.movement * 1000:.3g}"), "mm")
@@ -325,7 +327,7 @@ HELD,1,3
             s.dim(tuple(u), tuple(v), 6 if left_of @ ((u + v) / 2 - middle) >= 0 else -6, mm(math.dist(p, q)), input=key)
         x1, y1 = views[1][3], views[1][4]
         s.dim((x1, y1), (x1, y1 + d), 11, mm(size[C]), input=inputs.get("xyz"[C]))
-        s.note(note or f"Sizes in mm. {self.material}, {self.mass:.3g} kg.")
+        s.note(note or f"Sizes in mm. {self.material}, " + (f"{self.plate:g} mm plate, " if getattr(self, "plate", None) else "") + f"{self.mass:.3g} kg.")
         s.done()
 
 
@@ -357,4 +359,5 @@ def lightest(build, options=PLATES, safety=1.5, movement=None):
         low += 1
     uei.table("Sizes simulated", ["Option", "Mass, kg", "Stress, MPa", "Safety factor", "Movement, mm"], [[str(options[i]), round(p.mass, 3), round(p.stress / 1e6, 1), round(p.safety, 2), float(f"{p.movement * 1000:.3g}")] for i, p in sorted(done.items())])
     done[low].option = options[low]
+    done[low].plate = options[low] if tuple(options) == PLATES else None
     return done[low]
