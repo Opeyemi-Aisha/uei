@@ -1,0 +1,124 @@
+"""The side of the app that Nucle uses: signing in, limits and the written solution. The AI and Google's keys are stand-ins, the programs are real.
+Run inside the container: python tests/test_nucle.py        Add --serve to keep it open on port 8099 for Nucle's page."""
+import base64
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+import scripts
+
+b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+home, seen = Path(tempfile.mkdtemp()), []
+
+
+def key(name):
+    subprocess.run(["openssl", "genrsa", "-out", home / name, "2048"], check=True, capture_output=True)
+    n = subprocess.run(["openssl", "rsa", "-in", home / name, "-noout", "-modulus"], check=True, capture_output=True, text=True).stdout.split("=")[1].strip()
+    return b64(bytes.fromhex(n))
+
+
+def token(who, signer="good", kid="k1", alg="RS256", **changes):
+    now = int(time.time())
+    said = {"iss": "https://securetoken.google.com/nucle-6dd21", "aud": "nucle-6dd21", "sub": who, "iat": now - 5, "exp": now + 3600, **changes}
+    text = f'{b64(json.dumps({"alg": alg, "kid": kid}).encode())}.{b64(json.dumps(said).encode())}'
+    return text + "." + b64(subprocess.run(["openssl", "dgst", "-sha256", "-sign", home / signer], input=text.encode(), check=True, capture_output=True).stdout)
+
+
+FULL = "The answer in short.\n\n=== SOLUTION ===\n## The idea\n\nHeat of 4 kW moves from hot to cold.\n\n$$Q = m\\,c_p\\,\\Delta T$$\n\n$\\ce{A + 2B -> C}$"
+DESIGNED = "It moves [[Heat duty]].\n\n=== SOLUTION ===\n## What was asked\n\nThe duty is [[Heat duty]] and the shell is [[Shell diameter]].\n\n$$Q = [[Heat duty]]$$\n\n| Item | Value |\n|---|---|\n| Tube length | [[Tube length]] |"
+
+
+class Quiet(BaseHTTPRequestHandler):
+    def log_message(self, *_): pass
+
+
+class Stand(Quiet):
+    def do_GET(self):
+        self.send_response(200); self.end_headers(); self.wfile.write(json.dumps({"keys": [{"kid": "k1", "n": N, "e": "AQAB"}]}).encode())
+
+    def do_POST(self):
+        q = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); seen.append(q); m = q["messages"]
+        words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[The design in")[0]
+        self.send_response(200); self.end_headers()
+        def send(**d): self.wfile.write(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n".encode()); self.wfile.flush()
+        def tool(name, **a): send(tool_calls=[{"index": 0, "id": "c1", "function": {"name": name, "arguments": json.dumps(a)}}])
+        def talk(text):
+            for w in text.split(" "): send(content=w + " "); time.sleep(.02 if "--serve" in sys.argv else 0)
+        done = [x for x in m if x["role"] == "tool"]
+        if m[0]["content"].startswith("You are the checking engineer"):
+            last = m[-1]["content"] or ""
+            if "The other engineer's solution:" not in last: talk("My own answer is 4 kW.") if done else tool("run", title="Solve it again", code='uei.result("Own answer", 4.0, "kW")')
+            else: talk("DISAGREE\nThe pressure is wrong: my run gives 4." if "5 mistake" in last else "AGREE. I solved it with an energy balance.")
+        elif "tricky" in m[1]["content"]: talk(FULL if "does not agree" in m[-1]["content"] else FULL.replace("Heat of", "A 5 mistake here. Heat of"))
+        elif "hopeless" in m[1]["content"]: talk(FULL.replace("Heat of", "A 5 mistake here. Heat of"))
+        elif "elsewhere" in words and not done: tool("Weather_tool__get_weather", city="Lagos")
+        elif "unsure" in words: tool("ask", message="Two things decide the size.", questions=[{"question": "How much must it carry?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
+        elif "design" in words and not done: tool("plan", disciplines=["Process", "Mechanical"], steps=["Understand the problem", "Choose the method", "Size it", "Check it"], find="The size that does the job, and proof that it works.")
+        elif "design" in words and len(done) == 1: tool("design", title="Heat exchanger", change="First version", code=PART if "part" in words else scripts.COOLER)
+        elif "study" in words and not done: tool("run", title="Compare", code='uei.plot("Two curves", [0,1,2,3], {"A": [0,1,4,9], "B": [0,2,4,6]}, "time, s", "distance, m"); uei.result("Largest", 9.0, "m")')
+        else: talk(DESIGNED if "design" in words and "part" not in words else FULL)
+
+
+PART = scripts.BRACKET
+if __name__ == "__main__":
+    N = key("good"); key("bad")
+    threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9932), Stand).serve_forever, daemon=True).start()
+    env = os.environ | {"PORT": "8099", "UEI_MODEL_URL": "http://127.0.0.1:9932", "UEI_MODEL": "stand-in", "UEI_MODEL_KEY": "top-secret", "UEI_KEYS_URL": "http://127.0.0.1:9932/keys", **({"UEI_NUCLE_PROBLEMS": "3", "UEI_NUCLE_MESSAGES": "6"} if "--serve" not in sys.argv else {"UEI_NUCLE_PROBLEMS": "500", "UEI_NUCLE_MESSAGES": "500"})}
+    env["NUCLE_CONNECTIONS"] = "[]"
+    server = subprocess.Popen([sys.executable, str(ROOT / "server.py")], env=env, stdout=subprocess.DEVNULL)
+
+    def call(path, body=None, who=None):
+        try:
+            with urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:8099" + path, None if body is None else json.dumps(body).encode(), {"Authorization": f"Bearer {who}"} if who else {})) as r: return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e: return e.code, json.loads(e.read())
+
+    def follow(answer):
+        assert answer[0] == 200, answer
+        while (now := call(f"/api/chat?id={answer[1]['chat']}&from=0")[1])["busy"]: time.sleep(.1)
+        return answer[1]["chat"], now["events"]
+    ask = lambda text, who, **more: call("/api/chat", {"text": text, "from": "nucle", **more}, who)
+    try:
+        for _ in range(200):
+            try: call("/api/about"); break
+            except OSError: time.sleep(.3)
+        if "--serve" in sys.argv: print("ready", token("person-1"), flush=True); server.wait()
+        ada, ben = token("ada"), token("ben")
+        # Only a pass that Firebase signed for Nucle opens the door
+        now = int(time.time())
+        for bad in (None, "", "a.b.c", "x", ada[:-6] + "AAAAAA", token("ada", "bad"), token("ada", kid="k2"), token("ada", alg="none"), token("ada", exp=now - 500), token("ada", aud="other"), token("ada", iss="https://securetoken.google.com/other"), token(""), token("ada", iat=now + 9000), ada.split(".")[0] + "." + ben.split(".")[1] + "." + ada.split(".")[2]):
+            assert ask("explain", bad)[0] == 401, bad
+        # A question that needs no design gets a written solution and nothing else
+        one, e = follow(ask("explain why", ada))
+        assert [x["kind"] for x in e] == ["draft", "run", "done", "verified", "answer"] and e[1]["checking"] and e[3]["text"] == "I solved it with an energy balance.", e
+        assert e[-1]["text"] == "The answer in short." and e[-1]["solution"].startswith("## The idea") and "\\ce{A + 2B -> C}" in e[-1]["solution"], e
+        first = next(q for q in seen if q["messages"][0]["content"].startswith("You are the checking")); assert "Heat of 4 kW" not in json.dumps(first), "the checker saw the solution before solving"
+        system = seen[0]["messages"][0]["content"]; assert system.startswith("You are Nucle") and "uei.Plant" in system and "Example" not in system and "<<" not in system and True
+        # A design, with live values in the text, and the name on the drawing
+        two, e = follow(ask("design it", ada)); kinds = [x["kind"] for x in e]; d = next(x for x in e if x["kind"] == "design")
+        assert kinds == ["plan", "run", "design", "done", "draft", "verified", "answer"] and e[0]["find"].startswith("The size") and "[[Heat duty]]" in e[-1]["solution"], kinds
+        words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"by Nucle" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
+        named = {s["name"] for s in d["show"] if s["kind"] in ("result", "step")} | {i["name"] for i in d["inputs"]}; assert {"Heat duty", "Shell diameter", "Tube length"} <= named, sorted(named)
+        # A mistake is found, corrected, and only then handed over. One that stays is said out loud.
+        _, e = follow(ask("a tricky one", ben)); assert [x["kind"] for x in e if not x.get("checking")] == ["draft", "draft", "verified", "answer"] and "mistake" not in e[-1]["solution"], [x["kind"] for x in e]
+        _, e = follow(ask("a hopeless one", ben)); assert e[-1]["kind"] == "note" and e[-1]["bad"] and "does not agree" in e[-1]["text"], e[-1]
+        # Nobody can use another person's chat, and the PoC's page cannot either
+        assert ask("mine", ben, chat=two)[0] == 404 and call("/api/chat", {"text": "x", "chat": two})[0] == 404 and call("/api/edit", {"chat": two, "values": {"tube_length": 3}})[0] == 404
+        _, e = follow(call("/api/edit", {"chat": two, "values": {"tube_length": 3.0}, "from": "nucle"}, ada)); assert e[0]["version"] == 2
+        kept = call(f"/api/save?id={two}")[1]; again, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, ada)); assert [x["kind"] for x in e] == ["design"]
+        # The daily limits: problems first, then all messages
+        follow(ask("explain again", ada)); no = ask("explain once more", ada); assert no[0] == 429 and "3 new problems" in no[1]["error"], no
+        for _ in range(3): follow(ask("explain more", ada, chat=one))
+        assert ask("and more", ada, chat=one)[0] == 429 and ask("explain", token("cy"))[0] == 200
+        print("Nucle's side passed")
+    finally:
+        server.terminate()

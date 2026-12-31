@@ -48,6 +48,8 @@ def _add(item):
 
 
 # ---------- What the person sees ----------
+BRAND = "UEI"  # The name in the title block of drawings.
+
 
 def result(name, value, unit=""):
     _add({"kind": "result", "name": _short(name), "value": value if isinstance(value, str) else _number(value, f'result "{name}"'), "unit": _short(unit)})

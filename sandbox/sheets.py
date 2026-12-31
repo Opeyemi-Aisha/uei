@@ -96,8 +96,8 @@ class Sheet:
         self.poly([(10, 10), (410, 10), (410, 287), (10, 287)], ink)
         self.poly([(250, 10), (410, 10), (410, 28), (250, 28)], ink, "mint")
         self.text(254, 19.6, self.title, 3.6 if len(self.title) < 34 else 3.6 * 34 / len(self.title), bold=True)
-        self.text(254, 13, "Preliminary design by UEI. Not for construction.", 2.3)
-        self.text(406, 19.6, "UEI", 3.6, "end", bold=True)
+        self.text(254, 13, f"Preliminary design by {uei.BRAND}. Not for construction.", 2.3)
+        self.text(406, 19.6, uei.BRAND, 3.6, "end", bold=True)
         for i, n in enumerate(self.notes[:5]):
             self.text(15, 14 + 6 * (len(self.notes[:5]) - 1 - i), n, 2.5)
         for i in self.items[drawn:]:
@@ -113,7 +113,7 @@ class Sheet:
         doc.units = ezdxf.units.MM
         space = doc.modelspace()
         for name, (color, width) in LAYERS.items():
-            doc.layers.add(name.upper(), true_color=int(color[1:], 16), linetype={"hidden": "DASHED", "center": "CENTER", "signal": "DASHED"}.get(name, "CONTINUOUS"), lineweight=min((13, 18, 25, 35, 50), key=lambda w: abs(w - width * 100)))
+            doc.layers.add(name.upper(), **({"color": 7} if uei.BRAND == "Nucle" else {"true_color": int(color[1:], 16)}), linetype={"hidden": "DASHED", "center": "CENTER", "signal": "DASHED"}.get(name, "CONTINUOUS"), lineweight=min((13, 18, 25, 35, 50), key=lambda w: abs(w - width * 100)))
         for i in self.items:
             on = {"layer": i["l"].upper()}
             if i["t"] == "poly":

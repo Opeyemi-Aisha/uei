@@ -40,7 +40,7 @@ def work(seconds):
     with open("job.json") as f:
         given = json.load(f)
     uei._end[0] = time.time() + seconds
-    code = given["code"]
+    code, uei.BRAND = given["code"], given.get("brand") or "UEI"
     if any(line.strip().startswith(("import ", "from ")) and "CoolProp" in line for line in code.splitlines()):
         uei._touched.add("CoolProp")
     uei._edits.update(given.get("values") or {})

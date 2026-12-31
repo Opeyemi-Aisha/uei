@@ -20,7 +20,7 @@ RUN if [ "$(dpkg --print-architecture)" = amd64 ]; then /opt/uei/bin/pip install
 COPY --from=dwsim /opt/dwsim-mcp /opt/dwsim-mcp
 RUN if [ -e /opt/dwsim-mcp/dwsim-mcp ]; then apt-get update && apt-get install -y --no-install-recommends libicu74 libfontconfig1 && rm -rf /var/lib/apt/lists/*; fi
 WORKDIR /app
-COPY server.py editing.py prompt.txt ./
+COPY server.py editing.py connect.py connections.json prompt.txt nucle.txt checker.txt ./
 COPY sandbox sandbox
 COPY tests tests
 COPY web web

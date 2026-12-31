@@ -21,3 +21,13 @@ Render builds UEI and gives it a public link. Nothing runs on your computer.
 - Designs are kept in the visitor's own browser, not on the server.
 
 Every design is preliminary. A qualified engineer must approve it before anything is built or used.
+
+## Nucle and MCP
+
+Nucle (app.nucle.workers.dev) uses the same engine. Its requests carry `"from": "nucle"` and the person's Firebase pass, and its AI follows `nucle.txt`. Before a solution is handed over, `checker.txt` has a second AI solve the problem on its own and compare.
+
+Nucle's AI reaches its software through the Model Context Protocol (`connect.py`). The programs in this container are the first MCP server, open only inside the machine and only with a key that is made new at each start. To add other software, put its MCP server in `connections.json`:
+
+    [{"name": "Other software", "url": "https://example.com/mcp", "key_setting": "OTHER_SOFTWARE_KEY"}]
+
+`key_setting` is the name of the setting in Render that holds the key. Never write the key itself in the file. An optional `"tools": ["..."]` limits which of its tools the AI may use.
