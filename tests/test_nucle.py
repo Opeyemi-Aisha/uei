@@ -48,6 +48,8 @@ class Stand(Quiet):
 
     def do_POST(self):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); seen.append(q); m = q["messages"]
+        plain = lambda c: c if isinstance(c, str) or c is None else c[0]["text"]  # A message with pictures has its words in front.
+        m = [{**x, "content": plain(x["content"]) if "content" in x else None} for x in m]
         words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[")[0]
         self.send_response(200); self.end_headers()
         def send(**d): self.wfile.write(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n".encode()); self.wfile.flush()
@@ -55,7 +57,8 @@ class Stand(Quiet):
         def talk(text):
             for w in text.split(" "): send(content=w + " "); time.sleep(.02 if "--serve" in sys.argv else 0)
         done = [x for x in m if x["role"] == "tool"]
-        if m[0]["content"].startswith("You are the checking engineer"):
+        if m[0]["content"].startswith("You read pictures"): talk("=== photo.jpg ===\nQ1. Water flows at 12 kg/s. Find the [unclear: 45 or 46] result in uei.")
+        elif m[0]["content"].startswith("You are the checking engineer"):
             last = m[-1]["content"] or ""
             if "The other engineer's solution:" not in last: talk("My own answer is 4 kW.") if done else tool("run", title="Solve it again", code='uei.result("Own answer", 4.0, "kW")')
             else: talk("DISAGREE\nThe pressure is wrong: my run gives 4." if "5 mistake" in last else "AGREE. I solved it with an energy balance.")
@@ -193,6 +196,15 @@ if __name__ == "__main__":
         assert "'Temperature, °C': 121 numbers from" in json.dumps(seen[-1], ensure_ascii=False) or any("121 numbers" in json.dumps(q) for q in seen); assert [c["passed"] for c in d["show"] if c["kind"] == "check"] == [True, True]
         kept = call(f"/api/save?id={six}")[1]; seven, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, fay)); assert e[1]["kind"] == "design"
         _, e = follow(call("/api/edit", {"chat": seven, "values": {"gain": 3}, "from": "nucle"}, fay)); assert e[0]["effect"]["failed"] == ["The model follows the measured data"], e[0]["effect"]
+        # A photo of a question: it is read into words that stay, and the one who solves and the one who checks both see the picture itself
+        photo, gil = "data:image/jpeg;base64," + base64.b64encode(bytes(range(256)) * 40 + b"\xba\xe8\xa2" * 9).decode(), token("gil")
+        for bad in ("x", [1], [{"name": "a", "data": "https://example.com/a.jpg"}], [{"name": "a", "data": "data:text/html;base64,AAAA"}]): assert ask("explain", gil, pictures=bad)[0] == 400, bad
+        assert ask("explain", gil, pictures=[{"name": "a", "data": photo}] * 7)[0] == 413
+        before = len(seen); eight, e = follow(ask("explain", gil, pictures=[{"name": "photo.jpg", "data": photo}])); assert [x["kind"] for x in e][:2] == ["run", "done"] and e[0]["title"] == "Read photo.jpg" and e[-1]["kind"] == "answer", e[:3]
+        new = seen[before:]; look = [q for q in new if isinstance(q["messages"][1]["content"], list)]; assert len(look) == len(new) and all(q["messages"][1]["content"][1]["image_url"]["url"] == photo for q in look)
+        assert "[unclear: 45 or 46]" in new[1]["messages"][1]["content"][0]["text"] and "Begin the written solution with the question" in new[1]["messages"][1]["content"][0]["text"]
+        before = len(seen); follow(ask("explain part two", gil, chat=eight)); assert all(isinstance(q["messages"][-1]["content"], (str, type(None))) for q in seen[before:]) and "45 or 46" in json.dumps(seen[before]) and "base64" not in json.dumps(seen[before])
+        kept = call(f"/api/save?id={eight}")[1]; assert "photo - what Nucle read.txt" in kept["body"] and "base64" not in kept["body"]
         # The daily limits: problems first, then all messages
         follow(ask("explain again", ada)); no = ask("explain once more", ada); assert no[0] == 429 and "3 new problems" in no[1]["error"], no
         for _ in range(3): follow(ask("explain more", ada, chat=one))

@@ -67,11 +67,11 @@ def table(text):
     return out
 
 
-def about(name, text):
+def about(name, text, room=12000):
     """What a file holds, in a few lines."""
     found = table(text)
     if not found:
-        return f"{name}, a text:\n{text[:12000]}" + ("\n(cut here, the rest is in the file)" if len(text) > 12000 else "")
+        return f"{name}, a text:\n{text[:room]}" + ("\n(cut here, the rest is in the file)" if len(text) > room else "")
     rows, said = len(next(iter(found.values()))), []
     for column, cells in found.items():
         numbers = [c for c in cells if isinstance(c, float)]
