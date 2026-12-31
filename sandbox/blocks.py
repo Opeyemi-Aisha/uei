@@ -182,7 +182,8 @@ def draw(title, blocks, arrows):
                         far = [(i + p, j + sign * (c + m)) for m in range(long)]
                         x, y = real(*far[-1])
                         r = rect(x, y + 1.6 + line_ * (len(lines) - 1) if s == "top" else y - 1.2 - 2.4 * f, lines, "middle")
-                        hit = sum(max(0, min(r[2], q[2]) - max(r[0], q[0])) * max(0, min(r[3], q[3]) - max(r[1], q[1])) for q in boxes) + 40 * sum(v in wall or v in nodes for v in far[1:])
+                        hit = sum(max(0, min(r[2], q[2]) - max(r[0], q[0]) + 1.5) * max(0, min(r[3], q[3]) - max(r[1], q[1])) for q in boxes) + 40 * sum(v in wall or v in nodes for v in far[1:])
+                        hit = 6 * hit + 30 * sum(q[0] - 1 < real(*v)[0] < q[2] + 1 and q[1] < real(*v)[1] < q[3] for q in boxes[len(at) + 1:] for v in far)
                         tries.append((hit + abs(p - want) + (0 if long == 4 else 1.5) + (300 if r[0] < 12 or r[2] > 408 or r[1] < 12 or r[3] > 285 else 0), p, far))
                 far = min(tries)[2]
             path = far[::-1] if way == "in" else far

@@ -182,11 +182,113 @@ def equipment(g, u, x, y):
         g.valve(x, y, tag=t)
 
 
+def tower(g, u, x, lines, details, loop, note, reliefs, trips, goes):
+    """What stands round a distillation column: condenser, reflux drum and pump, reboiler, and what controls them."""
+    t, sheet, d, i = u.tag, g.s, u.info["distil"], u.info
+    w, h = shape(u)
+    top, foot, right, left = MID + h / 2, MID - h / 2, x + w / 2, x - w / 2
+    C, V, B, P = (f"{t} {k}" for k in ("condenser", "reflux drum", "reboiler", "reflux pump"))
+    code = lambda s: lines[s.number][0]
+    one, two, off = u.outs[0], u.outs[1], u.outs[2] if len(u.outs) > 2 and u.outs[2].total > 0 else None
+    for name, does, facts in ((C, "Condenses the vapour from the top", [["Heat", _MW(i["condenser"])], ["Outlet", f"{one.T:.0f} °C"]]), (V, "Holds the liquid for the reflux and the product", [["Working", f"{one.T:.0f} °C, {one.P:.3g} bar"]]),
+                              (B, "Boils the bottom of the column", [["Heat", _MW(i["reboiler"])], ["Bottom", f"{two.T:.0f} °C, {two.P:.3g} bar"]]), (P, "Sends the reflux back and the product out", [["Reflux ratio", f"{i['got']['R']:.3g}"]])):
+        details[name] = {"name": name, "where": does, "facts": facts, "ask": [t], "inputs": [u.input] if u.input else []}
+
+    def shell(cx, cy, name):
+        sheet.poly([(cx - 15, cy - 6), (cx + 15, cy - 6), (cx + 15, cy + 6), (cx - 15, cy + 6)], "steel", "paper", part=name)
+        for k in (-3, 0, 3):
+            g.line((cx - 12, cy + k), (cx + 12, cy + k), layer="thin", part=name)
+        for k in (-12, 12):
+            g.line((cx + k, cy - 6), (cx + k, cy + 6), layer="thin", part=name)
+    cx, cy, vy, py, by = x + 80, 214, 190, 164, 112
+    # Over the top, through the condenser, into the drum
+    g.flow((x, top), (x, 236), (cx, 236), (cx, cy + 6), part=f"{t} vapour")
+    shell(cx, cy, C)
+    sheet.text(cx + 17, cy + 8, C, 1.7, part=C)
+    g.flow((cx + 32, cy + 3), (cx + 15, cy + 3)); sheet.text(cx + 33, cy + 2.2, "Refrigerant" if d["T_top"] < 303 else "CWS", 1.8)
+    g.flow((cx + 15, cy - 3), (cx + 32, cy - 3)); sheet.text(cx + 33, cy - 3.8, "Return" if d["T_top"] < 303 else "CWR", 1.8)
+    g.flow((cx, cy - 6), (cx, vy + 6))
+    r = 6
+    arc = [(math.cos(a), math.sin(a)) for a in [math.pi / 2 - math.pi * k / 10 for k in range(11)]]
+    sheet.poly([*[(cx + 14 + 4 * a, vy + r * b) for a, b in arc], *[(cx - 14 - 4 * a, vy - r * b) for a, b in arc]], "steel", "paper", part=V)
+    sheet.text(cx, vy - .7, "Reflux drum", 1.7, "middle", part=V)
+    end = 268
+    if off is not None:
+        k = loop()
+        g.flow((cx + 12, vy + 6), (cx + 12, 202), (end, 202), part=code(off))
+        g.flag(end, 202, goes(off), off.end or off.name, False, part=off.end or off.name)
+        at = g.valve(cx + 58, 202, tag=f"PV-{k}")
+        tag = g.bubble(cx + 74, 220, "PIC", k)
+        g.line((cx + 74, 202), (cx + 74, 214.8), layer="thin")
+        g.signal((cx + 68.8, 220), (at[0], 220), at)
+        note(tag, f"Pressure in {t}", f"moves PV-{k}")
+        sheet.text(cx + 66, 204, code(off), 1.6, part=code(off))
+    # The pump, the reflux and the product
+    g.flow((cx, vy - 6), (cx, py + 4))
+    sheet.circle(cx, py, 4, fill="paper", part=P)
+    sheet.text(cx + 5.5, py + 4, P, 1.6, part=P)
+    k = loop()
+    g.flow((cx - 4, py), (x + 24, py), (x + 24, top - 8), (right, top - 8), part=f"{t} reflux")
+    at = g.valve(cx - 18, py, tag=f"FV-{k}")
+    tag = g.bubble(cx - 34, py + 15, "FIC", k)
+    g.line((cx - 34, py), (cx - 34, py + 9.8), layer="thin")
+    g.signal((cx - 28.8, py + 15), (at[0], py + 15), at)
+    note(tag, f"Reflux to {t}", f"moves FV-{k}")
+    k = loop()
+    g.flow((cx + 4, py), (end, py), part=code(one))
+    g.flag(end, py, goes(one), one.end or one.name, False, part=one.end or one.name)
+    at = g.valve(cx + 42, py, tag=f"LV-{k}")
+    tag = g.bubble(cx + 42, vy, "LIC", k)
+    g.line((cx + 18, vy), (cx + 36.8, vy), layer="thin")
+    g.signal((cx + 42, vy - 5.2), at)
+    note(tag, f"Liquid level in {V}", f"moves LV-{k}")
+    sheet.text(cx + 50, py + 2, code(one), 1.6, part=code(one))
+    tag = g.bubble(cx + 74, py - 15, "AI", loop())
+    g.line((cx + 74, py), (cx + 74, py - 9.8), layer="thin")
+    note(tag, f"Purity of {one.end or one.name}", "alarm when the purity is off")
+    # The bottom, and the reboiler beside it
+    rx = x + 52
+    g.flow((x, foot), (x, 86), (end, 86), part=code(two))
+    g.flow((rx, 86), (rx, by - 6), part=f"{t} to reboiler")
+    shell(rx, by, B)
+    sheet.text(rx + 17, by + 9, B, 1.7, part=B)
+    g.flow((rx, by + 6), (rx, by + 18), (right, by + 18), part=f"{t} boil-up")
+    g.flag(end, 86, goes(two), two.end or two.name, False, part=two.end or two.name)
+    sheet.text(cx + 50, 88, code(two), 1.6, part=code(two))
+    k = loop()
+    at = g.valve(cx + 42, 86, tag=f"LV-{k}")
+    tag = g.bubble(left - 17, foot + 6, "LIC", k)
+    g.line((left - 11.8, foot + 6), (left, foot + 6), layer="thin")
+    g.signal((left - 17, foot + .8), (left - 17, 102), (at[0], 102), at)
+    note(tag, f"Liquid level at the bottom of {t}", f"moves LV-{k}")
+    k = loop()
+    g.flow((rx + 62, by + 3), (rx + 15, by + 3)); sheet.text(rx + 63, by + 2.2, "Steam", 1.8)
+    g.flow((rx + 15, by - 3), (rx + 36, by - 3)); sheet.text(rx + 37, by - 3.8, "Condensate", 1.8)
+    at = g.valve(rx + 48, by + 3, tag=None)
+    sheet.text(rx + 53, by + 9, f"TV-{k}", 1.7, part=f"TV-{k}")
+    tag = g.bubble(right + 15, MID - 6, "TIC", k)
+    g.line((right + 9.8, MID - 6), (right, MID - 6), layer="thin")
+    g.signal((right + 20.2, MID - 6), (at[0], MID - 6), at)
+    note(tag, f"Temperature low in {t}, which holds the purity", f"moves TV-{k}, the steam valve")
+    for y, letters, words in ((MID + 26, "PI", f"Pressure at the top of {t}"), (MID + 11, "PDI", f"Pressure drop over {t}, which warns of flooding")):
+        tag = g.bubble(left - 17, y, letters, loop())
+        g.line((left - 11.8, y), (left, y), layer="thin")
+        note(tag, words)
+    bar = u.size["P"]
+    reliefs.append([g.relief(x + 4, top - 2, loop(), bar), t, float(f"{bar:.3g}"), "flare" if one.lhv > .01 else "safe place outside"])
+    trips.append([f"Very high pressure in {t}", "Close the steam to the reboiler"])
+
+
 def draw(p, title, per=3):
     todo = [u for u in p.units if u.ins and any(s.total > 0 for s in u.outs)]
     pages, now = [], []
     meets = lambda a, b: any(s.total > 0 and (s in b.ins or s.goes == b.tag) for s in a.outs)
     for u in todo:  # Up to three units to a sheet, following the flow. Two that are not joined stand further apart.
+        if "distil" in u.info:  # A distillation column has its own sheet, with its condenser, reflux drum and reboiler.
+            pages += [now] if now else []
+            pages.append([(u, 0)])
+            now = []
+            continue
         slot = now[-1][1] + (1 if meets(now[-1][0], u) else 2) if now else 0
         if slot >= per:
             pages.append(now)
@@ -277,6 +379,9 @@ def draw(p, title, per=3):
                     meter[j] = (tag, vx, y, k)
                     note(tag, f"Flow of {name}", f"moves FV-{k}" + (" to keep a set ratio to the main feed" if kind == "FFIC" else ""))
 
+            if "distil" in u.info:
+                tower(g, u, x, lines, details, loop, note, reliefs, trips, lambda s: "Plant limit" if s.role == "product" or s.goes is None else f"{s.goes}, sheet {where.get(s.goes, n)}")
+                continue
             outs = [s for s in u.outs if s.total > 0]
             ahead = joined[i] if i < len(joined) else None
             first = ahead or max(outs, key=lambda s: (s.vapour > .5, s.mass if u.kind not in ("column", "psa") else -s.MW))

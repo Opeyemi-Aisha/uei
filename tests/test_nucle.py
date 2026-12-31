@@ -63,6 +63,7 @@ class Stand(Quiet):
         elif "hopeless" in m[1]["content"]: talk(FULL.replace("Heat of", "A 5 mistake here. Heat of"))
         elif "elsewhere" in words and not done: tool("Weather_tool__get_weather", city="Lagos")
         elif "picture" in m[1]["content"]: talk(FULL) if done else tool("run", title="Vessel", code=PICTURE)
+        elif "a plant" in m[1]["content"] and m[-1]["content"].startswith("[Not finished yet"): talk(FULL.replace("## The", "## Layout\n\n" + ART + "\n\n## The", 1))
         elif "plant" in words and not done: tool("design", title="Methanol plant", change="First version", code=scripts.METHANOL.replace("uei.", "nucle."))
         elif "measured" in words and not done: tool("design", title="Step test", change="First version", code=MATCHED.replace("uei.", "nucle."))
         elif "move" in words and not done: tool("arrange", moves=[{"sheet": "P&ID 1", "thing": "K-101", "right": 10, "up": 12}, {"sheet": "flow diagram", "thing": "stream 2", "right": 0, "up": 9}] if "nowhere" not in words else [{"sheet": "P&ID 1", "thing": "X-9", "right": 1, "up": 1}])
@@ -136,7 +137,11 @@ if __name__ == "__main__":
         system = seen[0]["messages"][0]["content"]; assert system.startswith("You are Nucle") and "nucle.Plant" in system and "Example" not in system and "<<" not in system and True
         # A design, with live values in the text, and the name on the drawing
         two, e = follow(ask("design it", ada)); kinds = [x["kind"] for x in e]; d = next(x for x in e if x["kind"] == "design")
-        assert kinds == ["plan", "run", "design", "done", "draft", "verified", "answer"] and e[0]["find"].startswith("The size") and "[[Heat duty]]" in e[-1]["solution"], kinds
+        assert kinds == ["plan", "run", "design", "done", "draft", "run", "done", "verified", "answer"] and e[0]["find"].startswith("The size") and "[[Heat duty]]" in e[-1]["solution"], kinds
+        # The one who checks a design first only hears what was chosen, and not what came out
+        firsts = [q["messages"][1]["content"] for q in seen if q["messages"][0]["content"].startswith("You are the checking") and "design it" in q["messages"][1]["content"]]
+        assert firsts and all("Process water flow = 12" in f and "Heat duty" not in f and "You do not see their results yet" in f for f in firsts), firsts[0][-900:]
+        last = [q["messages"][-1]["content"] for q in seen if q["messages"][0]["content"].startswith("You are the checking")][-1]; assert "What their design gave in the software" in last and "Heat duty" in last
         assert e[0]["steps"][1] == "Configure the design in the plant simulator with the heat exchanger model and\nNucle parts", e[0]["steps"]
         words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"by Nucle" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
         named = {s["name"] for s in d["show"] if s["kind"] in ("result", "step")} | {i["name"] for i in d["inputs"]}; assert {"Heat duty", "Shell diameter", "Tube length"} <= named, sorted(named)
@@ -176,7 +181,7 @@ if __name__ == "__main__":
         mine = {"P&ID 1": {"m": {"K-101": [20, 0]}, "r": {"1003": {"p": [[1, 2], [3, 2]], "e": [[0, 0], [0, 0]]}}}}
         assert put(2, mine)[0] == 200 and put(2, mine)[0] == 200 and put(4, mine)[0] == 400 and put(1, mine)[0] == 400 and put(3, mine, ben)[0] == 404 and put(3, {"a": {"m": {"b": [1, "x"]}}})[0] == 400 and put(3, [1])[0] == 400
         _, e = follow(ask("move it up", eve, chat=four)); m = next(x for x in e if x["kind"] == "arranged"); assert (m["version"], m["from"], m["by"]) == (3, 2, "Nucle") and m["layout"]["P&ID 1"]["m"]["K-101"] == [30, 12] and m["layout"]["flow diagram"]["s"]["2"] == [0, 9] and "r" in m["layout"]["P&ID 1"], m
-        told = [q for q in seen if q["messages"][-1]["role"] == "tool"][-1]["messages"][-1]["content"]; assert "Moved." in told and "K-101 (" in told, told
+        told = [q for q in seen if q["messages"][-1]["role"] == "tool" and not q["messages"][0]["content"].startswith("You are the checking")][-1]["messages"][-1]["content"]; assert "Moved." in told and "K-101 (" in told, told
         _, e = follow(ask("move nowhere", eve, chat=four)); assert not any(x["kind"] == "arranged" for x in e)
         _, e = follow(call("/api/edit", {"chat": four, "values": {"purge": 6}, "from": "nucle"}, eve)); assert e[0]["version"] == 4 and e[0]["layout"] == m["layout"]
         kept = call(f"/api/save?id={four}")[1]; five, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, eve)); assert e[1]["layout"] == m["layout"] and [v["change"] for v in e[0]["list"]][1:3] == ["Moved things on the drawing"] * 2

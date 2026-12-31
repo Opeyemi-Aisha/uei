@@ -21,6 +21,29 @@ FLUID = {"H2O": "Water", "CO2": "CO2", "NH3": "Ammonia", "CH3OH": "Methanol", "H
 SPELL = {"AR": "Ar", "HE": "He", "WATER": "H2O", "STEAM": "H2O", "HYDROGEN": "H2", "METHANE": "CH4", "HCL": "HCl", "CL2": "Cl2", "N-C4H10": "C4H10", "NC4H10": "C4H10", "I-C4H10": "C4H10", "IC4H10": "C4H10", "N-C5H12": "C5H12", "NC5H12": "C5H12", "IC5H12": "C5H12", "OXYGEN": "O2", "NITROGEN": "N2", "METHANOL": "CH3OH", "AMMONIA": "NH3"}
 CONDENSE = ("H2O", "CH3OH", "NH3", "C2H5OH")  # These mix with water. The liquid is taken as an ideal solution.
 OILS = ("C3H8", "C3H6", "C4H10", "C5H12", "C6H6")
+LEVELS = (100, 40, 20, 10, 4, 2.5)  # Usual steam pressures, bar.
+
+
+def strict():
+    """Nucle works mixtures out as they really behave and does not accept what cannot be. The first version of UEI keeps its simpler rules."""
+    return uei.BRAND == "Nucle"
+
+
+@functools.lru_cache(None)
+def boils(P):
+    """The temperature at which water boils, °C."""
+    from CoolProp.CoolProp import PropsSI
+    return PropsSI("T", "P", P * 1e5, "Q", 0, "Water") - 273.15
+
+
+def level(T, most=100):
+    """The highest usual steam pressure that can be raised by something that is never colder than T °C. None if there is none."""
+    return next((P for P in LEVELS if P <= most and boils(P) + 10 <= T), None)
+
+
+def needed(T):
+    """The lowest usual steam pressure that can heat something to T °C. None if steam cannot."""
+    return next((P for P in LEVELS[::-1] if boils(P) - 10 >= T), None)
 
 
 @functools.lru_cache(None)
@@ -95,7 +118,15 @@ def psat(c, T):
 def h_liquid(c, T):
     """Enthalpy of the liquid less that of the ideal gas, kJ/kmol."""
     T = min(max(T, critical(c)[2] + .1), critical(c)[0] - .6)
-    return (_props("HL", c, T, 0) - _props("H", c, T, .001)) * mw(c) / 1000
+    return (_props("HL", c, T, 0) - _props("H", c, T, min(.001, .5 * _props("PV", c, T, 0) / 1e5))) * mw(c) / 1000  # The gas must stay a gas when it is very cold.
+
+
+def dissolved(c, T, wet):
+    """The same for a substance in a liquid mixture. A gas gives off a little heat when it dissolves."""
+    if any(wet.get(k, 0) > 0 for k in CONDENSE) or c not in FLUID:
+        import mixtures
+        return mixtures.dissolving(c)
+    return h_liquid(c, T)
 
 
 @functools.lru_cache(200000)
@@ -112,8 +143,11 @@ def _split(n, T, P):
         return {}
     z = {c: v / total for c, v in n.items() if v > 0}
     main = max(z, key=z.get)
-    if z[main] > .97 and main in FLUID and main not in CONDENSE + OILS:
+    if z[main] > (.97 if not strict() else .9999 if main in CONDENSE + OILS else .97) and main in FLUID and (main not in CONDENSE + OILS or strict()):
         return dict(n) if T < critical(main)[0] - .5 and P > psat(main, T) else {}
+    if strict():
+        import mixtures
+        return mixtures.liquid(n, T, P)
     can = [c for c in z if c in CONDENSE or (c in OILS and z.get("H2O", 0) < .01)]
     if not can:
         return {}
@@ -167,7 +201,7 @@ class Stream:
         if not total:
             return 0.0
         wet = self.liquid() if T == self._T else _split(self.n, T, self.P)
-        out = sum(v * h0(c, T) for c, v in self.n.items()) + sum(v * h_liquid(c, T) for c, v in wet.items() if v > 0)
+        out = sum(v * h0(c, T) for c, v in self.n.items()) + sum(v * (h_liquid(c, T) if c in CONDENSE or not strict() else dissolved(c, T, wet)) for c, v in wet.items() if v > 0)
         main = max(self.n, key=self.n.get)
         dry = self[main] - wet.get(main, 0)
         if self[main] / total > .97 and main in FLUID and dry > 1e-9 * total:
@@ -324,7 +358,7 @@ class Plant:
         self.title, self.build, self.settings, self.held, self.exact = title, build, settings, dict(Plant._start[0]), Plant._start[1]
         past = []
         for self.rounds in range(1, 161):  # Each round uses what came back in the round before.
-            self.units, self.streams, self.closed, self.goal, self.tags = [], [], {}, None, set()
+            self.units, self.streams, self.closed, self.goal, self.tags, self.wrong = [], [], {}, None, set(), {}
             self.result = build(self, **settings)
             open_ends = [k for k in self.held if k not in self.closed]
             uei._need(not open_ends, f"the recycle {', '.join(open_ends)} was started with p.recycle but never closed with p.close")
@@ -346,6 +380,8 @@ class Plant:
         for u in self.units:
             if u.kind == "exchanger":
                 self._along(u)
+            elif "distil" in u.info:
+                self._column(u)
         cold = [u for u in self.units if u.by == "fired" and u.heat > 0 and not u.info.get("fuelled")]
         spare = sum(u.info["asked"] for u in self.units if u.kind == "furnace") - sum(u.heat for u in self.units if u.info.get("fuelled"))
         uei._need(not cold or spare >= .999 * sum(u.heat for u in cold), f"the fired heater {', '.join(u.tag for u in cold)} has no fuel. Add {cold[0].tag if cold else ''} to the duty of p.burn, or leave duty out so that it covers every fired heater before it")
@@ -361,7 +397,7 @@ class Plant:
                 x.n = {c: v * k for c, v in x.n.items()}
             for u in self.units:
                 u.heat, u.power = u.heat * k, u.power * k
-                u.info = {a: (v * k if a in ("reboiler", "surplus", "released", "asked") else v) for a, v in u.info.items()}
+                u.info = {a: (v * k if a in ("reboiler", "surplus", "released", "asked", "condenser", "vapour") else v) for a, v in u.info.items()}
         real = [s for s in self.streams if s.total > 0 and s.role != "recycle"]
         for i, s in enumerate(real, 1):
             s.number = i
@@ -491,13 +527,39 @@ class Plant:
         uei._need(not (by == "steam" and duty > 0 and T > 320), f'{tag}: steam cannot heat a stream to {T:.0f} °C. Use by="fired", or p.exchange with a hotter stream')
         uei._need(by != "reboiler" or (duty < 0 and T >= 125), f'{tag}: a reboiler needs gas that is cooled to 125 °C or more, because the solvent boils at about 120 °C')
         if by is None:
-            by = ("steam" if T < 230 else "fired") if duty > 0 else "steam raising" if T > 170 else "cooling water"
+            by = ("steam" if T < 230 else "fired") if duty > 0 else "steam raising" if T > 170 else "chilled" if strict() and T < 30 else "cooling water"
+        bar = steam_bar or (40 if s.T > 270 else 10 if s.T > 200 else 4)
+        if strict() and abs(duty) > 1e-9:
+            bar = self._way(tag, by, duty, s.T, T, steam_bar, bar)
         kind = "heater" if duty >= 0 else "cooler"
         label = label or {"fired": "Fired heater", "steam": "Steam heater", "electric": "Electric heater", "steam raising": "Waste heat boiler", "reboiler": "Solvent reboiler", "cooling water": "Water cooler", "air": "Air cooler", "chilled": "Chiller"}.get(by, "Heater")
-        self._unit(tag, kind, label, ins, [out], duty, by=by, input=input, steam_bar=steam_bar or (40 if s.T > 270 else 10 if s.T > 200 else 4))
+        self._unit(tag, kind, label, ins, [out], duty, by=by, input=input, steam_bar=bar)
         return out
 
     cool = heat
+
+    def _way(self, tag, by, duty, T_in, T, given, usual):
+        """Is this way of heating or cooling possible at all? Heat only flows from hot to cold. Returns the steam pressure that fits."""
+        say = lambda name, why: self.wrong.__setitem__(f"{tag} {name}", why)
+        cooling = by in ("steam raising", "reboiler", "cooling water", "air", "chilled")
+        if (duty > 0) == cooling:
+            say("heats or cools as it says", f"{by} cannot {'heat' if duty > 0 else 'cool'} the stream from {T_in:.0f} to {T:.0f} °C")
+        elif by == "steam raising":
+            P = given or level(T, usual)
+            if P is None or boils(P) + 5 > T:
+                fits = level(T)
+                say("can raise its steam", f"Steam of {P or LEVELS[-1]:g} bar boils at {boils(P or LEVELS[-1]):.0f} °C, so gas that is cooled to {T:.0f} °C cannot raise it. " + (f"Use steam_bar={fits:g} or lower" if fits else "Raise steam only down to about 15 °C above its boiling point, and use the colder heat for something else, such as warming a feed with p.exchange"))
+            return P or LEVELS[-1]
+        elif by == "steam":
+            P = needed(T)
+            if P is None:
+                say("can be heated by steam", f"No usual steam is hot enough to reach {T:.0f} °C. Use p.exchange with a hotter stream, or by=\"fired\"")
+            return P or LEVELS[0]
+        elif by == "cooling water" and T < 30:
+            say("can be cooled by water", f"Cooling water of 25 °C cannot cool a stream to {T:.0f} °C. Use by=\"chilled\"")
+        elif by == "air" and T < 45:
+            say("can be cooled by air", f"Air of about 35 °C cannot cool a stream to {T:.0f} °C. Go on with cooling water")
+        return usual
 
     def exchange(self, tag, hot, cold, hot_out=None, cold_out=None, dp=0.3, label="Feed and product exchanger", hot_name=None, cold_name=None, input=None):
         """Heat one stream with another. Give hot_out or cold_out in °C. Returns x with x.hot and x.cold, as they leave."""
@@ -568,7 +630,11 @@ class Plant:
             t = T + 273.15
         out = self._new(name or f"{label} outlet", made(t), t, P)
         duty = 0.0 if T is None else (out.enthalpy() - s.enthalpy()) / 3.6e6
-        self._unit(tag, "reactor", label, ins, [out], duty, by="" if T is None else "fired" if duty > 0 else "steam raising", input=input, ghsv=ghsv, whole=not wanted, steam_bar=40 if t > 540 else 10, shift=approach)
+        by, bar = "" if T is None else "fired" if duty > 0 else "steam raising", 40 if t > 540 else 10
+        if strict() and T is not None:
+            bar = level(T, bar) or bar
+            by = ("steam" if T < 230 else "fired") if duty > 0 else "steam raising" if level(T) else "cooling water" if T >= 30 else "chilled"
+        self._unit(tag, "reactor", label, ins, [out], duty, by=by, input=input, ghsv=ghsv, whole=not wanted, steam_bar=needed(T) if by == "steam" else bar, shift=approach)
         return out
 
     def autothermal(self, tag, feed, T, oxidant={"O2": 0.995, "Ar": 0.005}, T_oxidant=150.0, oxidant_name="Oxygen", dp=1.0, label="Autothermal reformer", approach=0.0, name=None, ghsv=None, input=None):
@@ -613,12 +679,121 @@ class Plant:
         if kind == "psa" and "H2" in parts:
             P = 1.4 if P is None else P
             uei._need(removed_P is None or removed_P > max(P, .7 * s.P), f"{tag}: in a hydrogen PSA the hydrogen, x.removed, leaves at about the pressure of the feed ({s.P:.0f} bar) and the tail gas, x.rest, at 1.2 to 2 bar. Leave out removed_P and give P=1.4 for the tail gas")
+        if strict() and kind == "column" and s.vapour < .5 and all(c in CONDENSE + OILS for c, v in parts.items() if v > 0):
+            self.wrong[f"{tag} is worked out, not assumed"] = "It parts a liquid by an assumed split, so its purity, pressure, stages, size and heat mean nothing. Use p.distil, which works them out"
         t = s._T if T is None else T + 273.15
         rest = self._new(rest_name or f"{s.name} after {label.lower()}", {c: v * (1 - parts.get(c, 0)) for c, v in s.n.items()}, t, s.P - .5 if P is None else P)
         taken = self._new(removed_name or " and ".join(parts), {c: s[c] * v for c, v in parts.items()}, t if removed_T is None else removed_T + 273.15, (removed_P if removed_P is not None else s.P - .5))
         duty = (rest.enthalpy() + taken.enthalpy() - s.enthalpy()) / 3.6e6
-        self._unit(tag, {"psa": "psa", "membrane": "psa", "vessel": "vessel"}.get(kind, "column"), label, ins, [rest, taken], duty - power * taken.mass / 1e6, power * taken.mass / 1e6, by="cooling water", input=input, reboiler=heat * taken.mass / 3600)
+        self._unit(tag, {"psa": "psa", "membrane": "psa", "vessel": "vessel"}.get(kind, "column"), label, ins, [rest, taken], duty - power * taken.mass / 1e6, power * taken.mass / 1e6, by="cooling water", input=input, reboiler=heat * taken.mass / 3600, **({"assumed": True} if strict() else {}))
         return Ends("separate", removed=taken, rest=rest)
+
+    def distil(self, tag, stream, light, heavy, purity=99.0, recovery=99.0, P=1.3, product="top", basis="mol", reflux=1.25, stages=None, T_condenser=None, label="Distillation column", top_name="", bottom_name="", vent_name="", input=None):
+        """Part a liquid by boiling. light and heavy are the two substances between which the cut is made. purity is the % of the light one in the top
+        product, or with product="bottom" that of the heavy one in the bottom, and recovery the % of it that ends up there. P is the pressure at the top in bar.
+        The reflux is that many times the smallest one, or stages fixes the ideal stages. Returns x with x.top, x.bottom and x.vent, the gas that does not condense."""
+        import mixtures as mix
+        uei._need(strict(), "p.distil is not part of this version")
+        ins, s = self._join(tag, stream)
+        light, heavy = (next(iter(_comp({c: 1}))) for c in (light, heavy))
+        uei._need(product in ("top", "bottom") and basis in ("mol", "mass"), f'{tag}: product is "top" or "bottom", and basis "mol" or "mass"')
+        uei._need(0 < purity < 100 and 0 < recovery < 100, f"{tag}: purity and recovery are in %, and never exactly 100")
+        uei._need(P <= s.P + 1e-6, f"{tag}: the feed comes at {s.P:.3g} bar, below the {P:g} bar of the column. Put p.pump before it, or lower P")
+        uei._need(s[light] > 0 and s[heavy] > 0, f"{tag}: there is no {light if s[light] <= 0 else heavy} in its feed")
+        want, good = purity / 100, recovery / 100
+        if basis == "mass":
+            a, b = (light, heavy) if product == "top" else (heavy, light)
+            want = want / mw(a) / (want / mw(a) + (1 - want) / mw(b))
+        fed = Stream(s.name, s.n, s._T, P).warmed(s.enthalpy())
+        polar = light in CONDENSE
+        gas = {c for c in s.n if (c not in CONDENSE if polar else mix._known(c)[0] < 200)}
+        body = {c: v for c, v in s.n.items() if c not in gas}
+        T0, K = mix.boiling(body, P)
+        uei._need(K[light] > K[heavy], f"{tag}: {heavy} boils more easily than {light} here, so exchange light and heavy")
+        F, down = s[light], s[heavy]
+        others = [c for c in body if c not in (light, heavy)]
+
+        def condensed(t):  # The temperature of the condenser, all that comes over the top, and the part of it that condenses.
+            whole, boil = {**{c: v for c, v in t.items() if v > 0}, **{c: s[c] for c in gas}}, mix.boiling({c: v for c, v in t.items() if v > 0}, P)[0]
+            if T_condenser is not None or not gas:
+                at = T_condenser + 273.15 if T_condenser is not None else boil - 5
+                return at, whole, {c: v for c, v in _split(whole, at, P).items() if v > 0} if gas else dict(whole)
+            for at in np.linspace(boil - 5, min(boil - 5, 313.15), 9):  # Warm enough to keep gas out of the product, cold enough to lose no more than 1% of it with the gas.
+                wet = {c: v for c, v in _split(whole, at, P).items() if v > 0}
+                if t[light] - wet.get(light, 0) <= .01 * t[light]:
+                    break
+            return float(at), whole, wet
+        top, short = dict.fromkeys(body, 0.0), False
+        for _ in range(6 if others else 1):  # The rest follows its volatility, by Fenske's rule.
+            if product == "top":
+                top[light] = good * F
+                extra = sum(top[c] for c in others)
+                over = lambda h: condensed({**{c: top[c] for c in others if top[c] > 0}, light: top[light], heavy: h})
+                part = lambda h: (lambda w: w.get(light, 0) / max(sum(w.values()), 1e-30))(over(h)[2])
+                low, high = 1e-9 * F, top[light] * (1 / want - 1) + 1e-9 * F
+                short = part(low) < want
+                h = .005 * top[light] if short else brentq(lambda h: part(h) - want, low, high, xtol=1e-9 * F) if part(high) < want else high
+                top[heavy] = min(h, down * .999999)
+                uei._need(top[heavy] < down or short, f"{tag}: the feed is already purer than asked")
+            else:
+                held = good * down
+                heavier = sum(body[c] - top[c] for c in others)
+                room = held / want - held - heavier
+                short = room <= 0
+                top[heavy], top[light] = down - held, F - max(min(room, F * .999999), 1e-9 * F)
+            if others:
+                ends = lambda c: math.log(max(top[c], 1e-12 * body[c]) / max(body[c] - top[c], 1e-12 * body[c]))
+                rate = (ends(light) - ends(heavy)) / math.log(K[light] / K[heavy])
+                for c in others:
+                    r = math.exp(max(-60, min(60, ends(heavy) + rate * math.log(K[c] / K[heavy]))))
+                    top[c] = body[c] * r / (1 + r)
+        if short:
+            other = sorted((c for c in s.n if c not in (light, heavy)), key=lambda c: -s[c])[:2]
+            self.wrong[f"{tag} reaches its purity"] = f"{' and '.join(other)} in the feed leave{'s' if len(other) < 2 else ''} with the product, so it cannot reach {purity:g}%. Take {'them' if len(other) > 1 else 'it'} out first, by letting the feed down to a low pressure in a warm drum if it is a dissolved gas, or with a column before this one, or keep the condenser warmer"
+        t = {c: v for c, v in top.items() if v > 0}
+        at, whole, wet = condensed(t)
+        uei._need(sum(wet.values()) > 0, f"{tag}: nothing condenses at the top at {at - 273.15:.0f} °C and {P:g} bar")
+        end = {c: body[c] - top[c] for c in body}
+        T_end = mix.boiling(end, P + .15)[0]
+        one = self._new(top_name or f"{light} product", wet, at, P, 1.0)
+        two = self._new(bottom_name or f"{heavy} from {label.lower()}", end, T_end, P + .15, 1.0)
+        off = self._new(vent_name or f"{tag} vent gas", {c: v - wet.get(c, 0) for c, v in whole.items()}, at, P, 0.0)
+        duty = (one.enthalpy() + two.enthalpy() + off.enthalpy() - s.enthalpy()) / 3.6e6
+        self._unit(tag, "column", label, ins, [one, two, off] if off.total > 1e-9 * s.total else [one, two], duty, by="column", input=input,
+                   distil=dict(light=light, heavy=heavy, P=P, reflux=reflux, stages=stages, fed=fed, body=body, top={c: v for c, v in wet.items()}, bottom=end, K=K, over=whole, T_top=at, T_end=T_end), reboiler=0.0, condenser=0.0, vapour=0.0)
+        return Ends("distil", top=one, bottom=two, vent=off)
+
+    def _column(self, u):
+        """The inside of a distillation column: reflux, stages, heat and vapour. Done once, when the recycles have settled."""
+        import mixtures as mix
+        d = u.info["distil"]
+        light, heavy, P, fed = d["light"], d["heavy"], d["P"], d["fed"]
+        total = lambda n: sum(n.values())
+        share = lambda n: {c: v / total(n) for c, v in n.items()}
+        z = share(d["body"])
+        H = lambda n, T, wet: Stream("", n, T, P, wet).enthalpy() / total(n)
+        Tb, Td = mix.boiling(z, P)[0], mix.boiling(z, P, True)[0]
+        low, high, gases = H(d["body"], Tb, 1.0), H(d["body"], Td, 0.0), {c: v for c, v in fed.n.items() if c not in d["body"]}
+        now = (fed.enthalpy() - (Stream("", gases, fed._T, P, 0.0).enthalpy() if gases else 0)) / total(d["body"])
+        q = min(3.0, max(-1.0, (high - now) / (high - low)))
+        xD, xB = share({c: v for c, v in d["top"].items() if c in d["body"]}), share(d["bottom"])
+        two = z[light] + z[heavy]
+        if two > .97 and light in CONDENSE and heavy in CONDENSE:
+            pair = lambda x: x.get(light, 0) / (x.get(light, 0) + x.get(heavy, 0))
+            got = mix.mccabe(light, heavy, P, pair(z), q, pair(xD), pair(xB), d["reflux"], d["stages"])
+        else:
+            uei._need(not d["stages"], f"{u.tag}: stages can only be fixed for two substances. Leave it out")
+            got = mix.shortcut(z, d["K"], light, heavy, q, (total(d["top"]), total(d["bottom"])), xD, xB, d["reflux"])
+        D = total({c: v for c, v in d["top"].items() if c in d["body"]})
+        hot = mix.boiling(xD, P, True)[0]
+        inner = {c: v * D for c, v in xD.items()}
+        reflux = got["R"] * (Stream("", inner, hot, P, 0.0).enthalpy() - Stream("", inner, d["T_top"], P, 1.0).enthalpy()) / 3.6e6
+        over = (Stream("", d["over"], hot, P, 0.0).enthalpy() - sum(s.enthalpy() for i, s in enumerate(u.outs) if i != 1)) / 3.6e6
+        condenser = reflux + over
+        E = min(.9, .492 * (.3 * d["K"][light] / d["K"][heavy]) ** -.245)  # O'Connell, with 0.3 mPa s for a boiling liquid.
+        u.info.update(got=got, q=q, trays=math.ceil((got["N"] - 1) / E), E=E, condenser=condenser, reboiler=u.heat + condenser, vapour=(got["R"] + 1) * D)
+        if needed(d["T_end"] - 273.15) is None:
+            self.wrong[f"{u.tag} can boil its bottom"] = f"The bottom is {d['T_end'] - 273.15:.0f} °C, too hot for steam. Lower the pressure of the column"
 
     def compress(self, tag, stream, P, stages=None, efficiency=0.78, T_between=40.0, label="Compressor", name=None, input=None, cool_last=False):
         """Compress a gas to P in bar, in stages with cooling between them. Water that condenses between stages is taken out."""
@@ -731,6 +906,16 @@ class Plant:
             z["P"], z["T"] = max(Pmax * 1.1, Pmax + 2), Tmax + 30
             if not u.ins or not u.outs or not u.ins[0].total:
                 continue
+            if "distil" in u.info:
+                d, n = u.info["distil"], u.info["vapour"] / 3600
+                M = {c: v / sum(d["top"].values()) for c, v in d["top"].items()}
+                rho = d["P"] * 100 * sum(v * mw(c) for c, v in M.items()) / R / d["T_top"]
+                speed = .07 * math.sqrt((760 - rho) / rho)  # 80% of flooding for trays 0.6 m apart, by Souders and Brown.
+                area = n * R * d["T_top"] / d["P"] / 100 / speed / .88
+                D, L = max(.5, math.sqrt(4 * area / math.pi)), u.info["trays"] * .6 + 5
+                z.update(D=D, L=L, count=1, basis=f"{u.info['trays']} trays, gas speed {speed:.2g} m/s", text=f"Ø{D:.1f} × {L:.0f} m")
+                z["P"], z["T"] = max(d["P"] * 1.1, d["P"] + 2), d["T_end"] - 273.15 + 30
+                continue
             gas = max((s for s in (*u.ins, *u.outs)), key=lambda s: s.volume)
             if u.kind == "reactor":
                 rate = u.info.get("ghsv") or (8000 if u.info.get("fires") else 4000)
@@ -795,7 +980,7 @@ class Plant:
                 if u.info["surplus"] > .01 * u.info["released"]:
                     rows.append((u, "Heat left for steam", -u.info["surplus"], u.info["surplus"] * 3600 / 2100, "t/h"))
                 continue
-            if abs(u.heat) > 1e-6:
+            if abs(u.heat) > 1e-6 and "distil" not in u.info:
                 Q = u.heat
                 if u.by == "steam raising":
                     P = u.info.get("steam_bar") or 10
@@ -804,16 +989,62 @@ class Plant:
                 elif u.by == "reboiler":
                     rows.append((u, "Heat given to the solvent reboiler", Q, -Q, "MW"))
                 elif u.by == "steam":
-                    rows.append((u, "Steam used for heating", Q, Q * 3600 / 2000, "t/h"))
+                    bar = u.info.get("steam_bar")
+                    rows.append((u, f"Steam used at {bar:g} bar", Q, Q * 3600 / self._latent(bar), "t/h") if strict() else (u, "Steam used for heating", Q, Q * 3600 / 2000, "t/h"))
                 elif Q < 0 and u.by != "chilled":
                     rows.append((u, "Air cooling" if u.by == "air" else "Cooling water", Q, -Q * 3600 / 41.8, "t/h") if u.by != "air" else (u, "Air cooling", Q, -Q, "MW"))
                 else:
                     rows.append((u, {"fired": "Fired heat", "electric": "Electric heat", "chilled": "Refrigeration"}.get(u.by, "Heat from the surroundings"), Q, abs(Q), "MW"))
-            if u.info.get("reboiler"):
+            if self._cold(u):
+                rows.append((u, "Electric power of the refrigeration", self._cold(u), self._cold(u) * 1000, "kW"))
+            if "distil" in u.info:
+                bar, C = needed(u.info["distil"]["T_end"] - 273.15) or 100, u.info["condenser"]
+                rows += [(u, f"Steam used at {bar:g} bar in the reboiler", u.info["reboiler"], u.info["reboiler"] * 3600 / self._latent(bar), "t/h"), (u, "Refrigeration in the condenser", -C, C, "MW") if self._cold(u) else (u, "Cooling water in the condenser", -C, C * 3600 / 41.8, "t/h")]
+            elif u.info.get("reboiler"):
                 rows += [(u, "Low pressure steam for the reboiler", u.info["reboiler"], u.info["reboiler"] * 3600 / 2130, "t/h"), (u, "Cooling of the solvent", -u.info["reboiler"], u.info["reboiler"] * 3600 / 41.8, "t/h")]
             if u.power > 1e-9:
                 rows.append((u, "Electric power", u.power, u.power * 1000, "kW"))
         return rows
+
+    @staticmethod
+    def _latent(bar):
+        from CoolProp.CoolProp import PropsSI
+        return (PropsSI("H", "P", bar * 1e5, "Q", 1, "Water") - PropsSI("H", "P", bar * 1e5, "Q", 0, "Water")) / 1000
+
+    @staticmethod
+    def _cold(u):
+        """MW of electricity that refrigeration takes, at half of what is possible in theory."""
+        cold = "distil" in u.info and u.info["distil"]["T_top"] < 303
+        if not strict() or not cold and (u.by != "chilled" or u.heat >= 0 or not u.outs):
+            return 0.0
+        T = u.outs[0]._T - 8
+        return (u.info["condenser"] if cold else -u.heat) * (313.15 - T) / T / .5
+
+    @property
+    def electricity(self):
+        """All electric power, MW: machines, electric heaters and refrigeration."""
+        return sum(u.power for u in self.units) + sum(u.heat for u in self.units if u.by == "electric" and u.heat > 0) + sum(self._cold(u) for u in self.units)
+
+    def _steam(self):
+        """Steam raised against steam needed, each at its own temperature: steam of a low pressure cannot heat what is hotter than itself.
+        Returns the heat used, the heat that must be bought, and what is left of each pressure."""
+        given = -sum(u.heat for u in self.units if u.by == "reboiler")
+        have = sorted([[u.info.get("steam_bar") or 10, -u.heat] for u in self.units if u.by == "steam raising" and u.heat < 0])
+        want = []
+        for u in self.units:
+            if u.info.get("reboiler"):
+                straight = min(given, u.info["reboiler"])
+                given -= straight
+                want.append([(u.info["distil"]["T_end"] - 273.15 if "distil" in u.info else 120) + 10, u.info["reboiler"] - straight])
+            if u.by == "steam" and u.heat > 0:
+                want.append([u.outs[0].T + 10, u.heat])
+        used = 0.0
+        for T, q in sorted(want, reverse=True):
+            for h in have:
+                if boils(h[0]) >= T - 1e-6:
+                    part = min(h[1], q)
+                    h[1], q, used = h[1] - part, q - part, used + part
+        return used, sum(q for _, q in want) - used, have
 
     def heat_use(self):
         """Where the heat of the plant goes: what it uses again, what is left over and what is lost."""
@@ -831,6 +1062,13 @@ class Plant:
             if P > 1:
                 h, s = PropsSI("H", "P", P * 1e5, "Q", 1, "Water"), PropsSI("S", "P", P * 1e5, "Q", 1, "Water")
                 power += spare * .8 * (h - PropsSI("H", "P", 1e4, "S", s, "Water")) / (h - PropsSI("H", "T", 318.15, "Q", 0, "Water"))
+        if strict():
+            used, wanted, left = self._steam()
+            wanted, power = wanted + used, 0.0
+            for P, spare in left:
+                h, s = PropsSI("H", "P", P * 1e5, "Q", 1, "Water"), PropsSI("S", "P", P * 1e5, "Q", 1, "Water")
+                power += spare * .8 * (h - PropsSI("H", "P", 1e4, "S", s, "Water")) / (h - PropsSI("H", "T", 318.15, "Q", 0, "Water"))
+            boil = sum(u.info["condenser"] if "distil" in u.info else u.info.get("reboiler", 0) for u in self.units)
         cooled = -sum(u.heat for u in self.units if u.heat < 0 and u.by in ("cooling water", "air")) + boil
         fires = [u for u in self.units if u.kind == "furnace"]
         stack = sum(s.energy for u in fires for s in u.outs) + sum(u.info["lost"] * u.info["released"] for u in fires)
@@ -887,10 +1125,14 @@ class Plant:
         uei.result(feed.name, *flow(feed))
         carbon = sum(s.n[c] * atoms(c).get("C", 0) for s in self.feeds for c in s.n)
         held = captured if captured is not None else next((s for s in self.products if s.x("CO2") > .9 and s is not main), None)
-        if held is not None and carbon:
+        if held is not None and carbon and strict():
+            uei.result("Carbon captured" if held.x("CO2") > .5 else f"Carbon that ends up in {held.name}", num(100 * sum(held.n[c] * atoms(c).get("C", 0) for c in held.n) / carbon), "% of all carbon fed")
+            if held.x("CO2") > .5:
+                uei.result("CO2 captured", num(held["CO2"] * mw("CO2") * 24 / 1000), "t/day")
+        elif held is not None and carbon:
             uei.result("Carbon captured", num(100 * sum(held.n[c] * atoms(c).get("C", 0) for c in held.n) / carbon), "% of all carbon fed")
             uei.result("CO2 captured", num(held["CO2"] * mw("CO2") * 24 / 1000), "t/day")
-        uei.result("Electric power", num(power), "MW")
+        uei.result("Electric power", num(self.electricity if strict() else power), "MW")
 
         off = abs(mass[1] - mass[0]) / mass[0]
         uei.check("Material balance: mass in equals mass out", off < 1e-4, f"{mass[0] / 1000:,.2f} t/h in, {mass[1] / 1000:,.2f} t/h out, difference {off:.1e} of the feed")
@@ -902,8 +1144,14 @@ class Plant:
         if self.goal and self.goal[1]:
             want, have = self.goal[2], self.goal[0][self.goal[1]]
             uei.check("The plant makes the amount asked for", abs(have / want - 1) < 1e-3, f"{have:,.0f} kmol/h of {self.goal[1]} in {self.goal[0].name}, {want:,.0f} kmol/h asked for")
+        assumed = self._assumed(main) if strict() else None
         if purity is not None:
-            uei.check(f"{main.name} is at least {purity:g} mol% {best}", 100 * main.x(best) >= purity, f"{100 * main.x(best):.2f} mol% in the simulation")
+            uei.check(f"{main.name} is at least {purity:g} mol% {best}", 100 * main.x(best) >= purity - 1e-6 * strict(), f"{100 * main.x(best):.2f} mol% in the simulation" + (f". This follows from what {assumed} is assumed to remove, so it is what that unit must be bought to do, not a prediction" if assumed else ""))
+        for name, why in self.wrong.items():
+            uei.check(name, False, why)
+        if strict():
+            self._inside()
+            self._thrifty()
         if capture is not None:
             uei._need(held is not None and carbon, "report cannot find the captured CO2. Give it as captured=stream")
             part = 100 * sum(held.n[c] * atoms(c).get("C", 0) for c in held.n) / carbon
@@ -938,26 +1186,93 @@ class Plant:
             duty = u.info.get("now", 0)
             rows.append([u.tag, u.label, num(a), num(u.heat) if abs(u.heat) > 1e-9 else 0, num(u.power) if u.power else 0, num(b), f"{duty:.4g} MW passes between its streams" if duty else {"fired": "from the burners", "burner": "to the heaters, steam and losses"}.get(u.by, u.by) if abs(u.heat) > 1e-6 else ""])
         uei.table("Energy balance of every unit, MW", ["Unit", "Service", "In with streams", "Heat added", "Power added", "Out with streams", "Heat goes with"], rows, tab="balance")
-        rows = [["In", s.end, num(s.energy)] for s in self.feeds] + [["In", "Electric power to machines", num(power)]] + ([["In", "Net heat supplied", num(heat)]] if heat > 0 else [])
+        electric = sum(u.heat for u in self.units if u.by == "electric" and u.heat > 0) if strict() else 0.0
+        heat -= electric
+        rows = [["In", s.end, num(s.energy)] for s in self.feeds] + [["In", "Electric power to machines", num(power)]] + ([["In", "Electric power to heaters", num(electric)]] if electric else []) + ([["In", "Net heat supplied", num(heat)]] if heat > 0 else [])
+        if electric:  # The same balance, with the electric heat shown by itself.
+            energy = (sum(s.energy for s in self.feeds) + power + electric + max(heat, 0), sum(s.energy for s in self.products) + max(-heat, 0))
         rows += [["Out", s.end, num(s.energy)] for s in self.products] + ([["Out", "Net heat to steam, cooling and losses", num(-heat)]] if heat < 0 else [])
         uei.table("Energy balance of the whole plant, MW", ["", "Item", "MW"], rows + [["Total in", "", num(energy[0], 6)], ["Total out", "", num(energy[1], 6)]], tab="balance")
         use = self.utilities()
         if use:
             uei.table("Utilities", ["Unit", "Utility", "Heat or power, MW", "Amount", "Unit of amount"], [[u.tag, what, num(q), num(a), w] for u, what, q, a, w in use], tab="balance")
         self.heat_use()
-        uei.table("Equipment list", ["Tag", "Equipment", "First size", "Design °C", "Design bar", "Sized by"], [[u.tag, u.label, u.size.get("text", ""), round(u.size["T"]), num(u.size["P"], 3), u.size.get("basis", "")] for u in self.units], tab="equipment")
+        uei.table("Equipment list", ["Tag", "Equipment", "First size", "Design °C", "Design bar", "Sized by"], [row for u in self.units for row in ([u.tag, u.label, u.size.get("text", ""), round(u.size["T"]), num(u.size["P"], 3), u.size.get("basis", "")], *self._ends(u))], tab="equipment")
         uei.step("Enthalpy of every stream", "NASA data for each substance, with boiling and condensing from CoolProp", f"{len(real)} streams")
         uei.step("Chemical equilibrium", "lowest Gibbs energy, solved by Cantera " + ct.__version__, f"{sum(u.kind == 'reactor' for u in self.units)} reactors")
         if self.goal:
             uei.step("Plant size", f"all flows × one factor, so that {self.goal[0].name} meets the target", num(self.goal_amount), self.goal_unit)
-        uei.assume("Steady running at full load. Gas mixtures are taken as ideal, and nearly pure water, steam, CO2 and hydrogen as real fluids")
+        uei.assume("Steady running at full load. " + ("The gas phase of a mixture is taken as ideal" if strict() else "Gas mixtures are taken as ideal") + ", and nearly pure water, steam, CO2 and hydrogen as real fluids")
         uei.assume("The energy of a stream is its lower heating value plus its heat above 25 °C, with water as vapour. Liquid water therefore counts as slightly negative")
-        uei.assume("Water condenses as a pure liquid. Small amounts of gas that dissolve in it are left out")
-        if any(u.kind in ("column", "psa") for u in self.units):
+        if not strict():
+            uei.assume("Water condenses as a pure liquid. Small amounts of gas that dissolve in it are left out")
+        elif any(0 < 1 - s.vapour for s in real if len(s.n) > 1):
+            uei.assume("What condenses and dissolves follows NRTL and Henry's law in water, alcohols and ammonia, and Peng-Robinson in hydrocarbons")
+        if any(self._cold(u) for u in self.units):
+            uei.assume("Refrigeration takes twice the electricity that is possible in theory, and gives its heat off at 40 °C")
+        if any(u.kind in ("column", "psa") and "distil" not in u.info for u in self.units):
             uei.assume("Absorbers and PSA units are described by how much they remove. Their inside, solvent and cycle need a specialised program or the supplier")
         if any(u.kind == "reactor" and "reactions" not in u.info for u in self.units):
             uei.assume("Reactors reach the chemical equilibrium stated. Catalyst life and carbon formation were not studied")
         uei.assume("Equipment sizes are first estimates by short-cut rules, for a study and a layout only")
+
+    def _assumed(self, s):
+        """The unit whose assumed split decides how pure a stream is, or None when it was worked out."""
+        for _ in range(12):
+            u = next((u for u in self.units if u.tag == s.source), None)
+            if u is None or len(u.ins) != 1 and u.kind != "exchanger":
+                return None
+            if u.info.get("assumed"):
+                return u.tag
+            if u.kind in ("reactor", "drum", "furnace") or "distil" in u.info:
+                return None
+            s = u.ins[u.outs.index(s)] if u.kind == "exchanger" else u.ins[0]
+        return None
+
+    def _ends(self, u):
+        """The condenser and the reboiler of a distillation column, for the equipment list."""
+        if "distil" not in u.info:
+            return []
+        d, C, B = u.info["distil"], u.info["condenser"], u.info["reboiler"]
+        T, bar = d["T_top"] - 273.15, needed(d["T_end"] - 273.15) or 100
+        a, b = (max(T - 35, 3), max(T + 5 - 25, 4)) if not self._cold(u) else (8, 13)
+        mean, over = (b - a) / math.log(b / a) if abs(a - b) > 1e-6 else a, max(boils(bar) - d["T_end"] + 273.15, 5)
+        return [[f"{u.tag} condenser", "Condenses the vapour from the top", f"{C * 1e6 / 700 / mean:,.0f} m²", round(u.size["T"]), float(f"{u.size['P']:.3g}"), f"700 W/m²K, {mean:.0f} °C mean difference"],
+                [f"{u.tag} reboiler", "Boils the bottom", f"{B * 1e6 / 1000 / over:,.0f} m²", round(u.size["T"]), float(f"{u.size['P']:.3g}"), f"1000 W/m²K, {over:.0f} °C difference"]]
+
+    def _inside(self):
+        """What was found inside each distillation column, as results that the text can quote."""
+        num = lambda v: float(f"{v:.4g}")
+        for u in self.units:
+            if "distil" not in u.info:
+                continue
+            i, d = u.info, u.info["distil"]
+            got = i["got"]
+            uei.step(f"{u.tag} smallest reflux ratio", f"{got['method']}, {d['light']} from {d['heavy']} at {d['P']:g} bar", num(got["Rmin"]))
+            uei.step(f"{u.tag} reflux ratio", "fixed by the stages chosen" if d["stages"] else f"{d['reflux']:g} × the smallest", num(got["R"]))
+            uei.step(f"{u.tag} ideal stages", f"with the reboiler as one of them, feed on stage {got['feed']} from the top", num(got["N"]))
+            uei.step(f"{u.tag} trays", f"(ideal stages − 1) / {i['E']:.2f}, the efficiency by O'Connell", i["trays"])
+            uei.step(f"{u.tag} reboiler", "energy balance over the column", num(i["reboiler"]), "MW")
+            uei.step(f"{u.tag} condenser", "reflux and product condensed", num(i["condenser"]), "MW")
+            for s, end in ((u.outs[0], "top"), (u.outs[1], "bottom")):
+                best = max(s.n, key=s.n.get)
+                uei.step(f"{u.tag} {end}, {best}", f"{s.T:.0f} °C and {s.P:.3g} bar", num(100 * s.x(best)), "mol%")
+
+    def _thrifty(self, near=15.0):
+        """Is heat bought that the plant could have taken from its own hot streams?"""
+        found = self._targets(near)
+        if not found:
+            return
+        least, all_cold = found[4], float(found[1][1][-1])
+        bought = self.bought
+        room = max(.25 * all_cold, .05)
+        uei.check("The plant uses its own heat before it buys any", bought <= least + room, f"{bought:.3g} MW of heat is bought, as steam, electric heat or extra fuel. With every hot stream used, {least:.3g} MW would be enough" + ("" if bought <= least + room else ". Heat the cold streams with the hottest streams through p.exchange first, and raise steam only from what is left"))
+
+    @property
+    def bought(self):
+        """MW of heat from outside: steam that the plant does not make, electric heat, and fuel that was added for the burners."""
+        extra = sum(s.lhv for u in self.units if u.kind == "furnace" for s in u.ins if s.role == "feed" and s.lhv > 0)
+        return self._steam()[1] + sum(u.heat for u in self.units if u.by == "electric" and u.heat > 0) + extra
 
     # ---------- The simulation, seen ----------
 
@@ -992,6 +1307,21 @@ class Plant:
             top = sorted({c for s in line for c in s.n}, key=lambda c: -max(s.x(c) for s in line))[:6]
             uei.plot("Composition along the main line", at, {c: [100 * s.x(c) for s in line] for c in top}, "stream number", "mol%", marks=marks)
             uei.table("The main line, step by step", ["Stream", "Leaves", "°C", "bar", "t/h"], [[s.number, s.source or s.end, round(s.T, 1), round(s.P, 2), float(f"{s.mass / 1000:.4g}")] for s in line], tab="model")
+        for u in self.units:
+            got = u.info.get("got") or {}
+            if "path" in got:
+                x = got["x"]
+                px, py = zip(*got["path"])
+                grid = np.unique(np.concatenate([x, px]))
+                walk = np.interp(grid, px[::-1], py[::-1])
+                span = (grid >= min(px)) & (grid <= max(px))
+                steps = np.full(len(grid), np.nan)
+                for (a, ya), (b, yb) in zip(got["path"], got["path"][1:]):
+                    if abs(ya - yb) < 1e-12:
+                        steps[(grid > min(a, b)) & (grid <= max(a, b))] = ya
+                line = np.where(span, got["op"](grid), np.nan)
+                c = u.info["distil"]
+                uei.plot(f"{u.tag}: stages between liquid and vapour at {c['P']:g} bar", grid * 100, {"Equilibrium": np.interp(grid, x, got["y"]) * 100, "Operating lines": np.minimum(line, 1) * 100, "Stages": steps * 100, "Vapour equal to liquid": grid * 100}, f"{c['light']} in the liquid, mol%", f"{c['light']} in the vapour, mol%")
         for title, setting, values, outputs, *labels in sweeps:
             uei._need(setting in self.settings or callable(self.build), "a sweep needs the name of a setting of the build function")
             found = {k: [] for k in outputs}
@@ -1012,8 +1342,8 @@ class Plant:
             uei.plot(title, good, found, *(labels or [setting]))
         self.pinch()
 
-    def pinch(self, near=15.0):
-        """Composite curves: how much of the heat the plant could recover from itself."""
+    def _targets(self, near=15.0):
+        """The hot and the cold streams put together, and the least heat and cooling from outside when they are never closer than this."""
         hot, cold = [], []
         for u in self.units:
             pairs = [(u.ins[0], u.outs[0])] if u.kind in ("heater", "cooler") and len(u.ins) == 1 else [(u.ins[0], u.outs[0]), (u.ins[1], u.outs[1])] if u.kind == "exchanger" else []
@@ -1026,8 +1356,19 @@ class Plant:
                 body = Stream("", a.n, a._T, (a.P + b.P) / 2)
                 H = np.array([body.enthalpy(t) for t in steps]) / 3.6e6
                 (hot if b._T < a._T else cold).append((steps, H))
+        if strict():  # Reactors and columns take and give heat too, at one temperature.
+            for u in self.units:
+                flat = lambda T, q: (np.array([T, T + .5]), np.array([0.0, q]))
+                if u.kind == "reactor" and u.by in ("steam raising", "cooling water") and u.heat < 0:
+                    hot.append(flat(u.outs[0]._T - .5, -u.heat))
+                elif u.kind == "reactor" and u.heat > 0:
+                    cold.append(flat(u.outs[0]._T, u.heat))
+                if u.info.get("reboiler"):
+                    cold.append(flat(u.info["distil"]["T_end"] if "distil" in u.info else 393.15, u.info["reboiler"]))
+                if u.info.get("condenser"):
+                    hot.append(flat(u.info["distil"]["T_top"] - .5, u.info["condenser"]))
         if not hot or not cold:
-            return
+            return None
         def curve(parts):
             T = np.unique(np.concatenate([p[0] for p in parts]))
             Q = np.zeros(len(T))
@@ -1046,12 +1387,20 @@ class Plant:
                 low, high = (low, mid) if gap(mid) >= near else (mid, high)
         shift = high if gap(low) < near else low
         heat_min, cool_min = max(0.0, shift + Qc[-1] - Qh[-1]), shift
+        return (Th, Qh), (Tc, Qc), low, high, heat_min, cool_min, shift
+
+    def pinch(self, near=15.0):
+        """Composite curves: how much of the heat the plant could recover from itself."""
+        found = self._targets(near)
+        if not found:
+            return
+        (Th, Qh), (Tc, Qc), low, high, heat_min, cool_min, shift = found
         q = np.unique(np.concatenate([np.linspace(0, Qh[-1], 160), np.linspace(shift, shift + Qc[-1], 160)]))
         uei.plot(f"Heat recovery: hot and cold streams at {near:.0f} °C apart", q, {"Hot streams, being cooled": np.where(q <= Qh[-1] + 1e-9, np.interp(q, Qh, Th) - 273.15, np.nan), "Cold streams, being heated": np.where((q >= shift - 1e-9) & (q <= shift + Qc[-1] + 1e-9), np.interp(q - shift, Qc, Tc) - 273.15, np.nan)}, "heat passed, MW", "°C")
-        now_h = sum(u.heat for u in self.units if u.kind == "heater")
-        now_c = -sum(u.heat for u in self.units if u.kind == "cooler")
+        now_h = sum(u.heat for u in self.units if u.kind == "heater") if not strict() else self.bought
+        now_c = -sum(u.heat for u in self.units if u.kind == "cooler") if not strict() else sum(u.info.get("condenser", 0) - (min(u.heat, 0) if u.kind in ("cooler", "reactor") else 0) for u in self.units) - self._steam()[0]
         num = lambda v: float(f"{v:.4g}")
-        uei.table("Heat recovery target", ["", "In this design, MW", "Least possible, MW"], [["Heat supplied from outside", num(now_h), num(heat_min)], ["Heat removed by coolers and boilers", num(now_c), num(cool_min)]], tab="model")
+        uei.table("Heat recovery target", ["", "In this design, MW", "Least possible, MW"], [["Heat supplied from outside" if not strict() else "Heat bought from outside", num(now_h), num(heat_min)], ["Heat removed by coolers and boilers", num(now_c), num(cool_min)]], tab="model")
 
     def model(self):
         """A simple 3D view of the plant, coloured by temperature. Sizes are the first sizes of the equipment."""
@@ -1153,7 +1502,9 @@ class Plant:
             facts.append(["Heat exchanged", _MW(abs(u.info["duty"]))])
         if abs(u.power) > 1e-6:
             facts.append(["Power", _MW(u.power) if u.power >= .1 else f"{u.power * 1000:.3g} kW"])
-        if u.by and abs(u.heat) > 1e-6:
+        if "distil" in u.info:
+            facts = [f for f in facts if not f[0].startswith("Heat ")] + [["Top", f"{out.T:.0f} °C, {out.P:.3g} bar"], ["Bottom", f"{u.outs[1].T:.0f} °C, {u.outs[1].P:.3g} bar"], ["Reflux ratio", f"{u.info['got']['R']:.3g}"], ["Trays", f"{u.info['trays']}"], ["Reboiler", _MW(u.info["reboiler"])], ["Condenser", _MW(u.info["condenser"])]]
+        elif u.by and abs(u.heat) > 1e-6:
             facts.append(["Heated by" if u.heat > 0 else "Cooled by", u.by])
         if u.size.get("text"):
             facts += [["Size", u.size["text"]], ["Design", f"{u.size['T']:.0f} °C, {u.size['P']:.0f} bar"]]

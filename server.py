@@ -28,6 +28,7 @@ from pathlib import Path
 import arrange
 import connect
 import editing
+import proof
 
 sys.path.append(str(Path(__file__).resolve().parent / "sandbox"))
 import readfile  # noqa: E402
@@ -547,7 +548,7 @@ def next_day():
 # ---------- Names ----------
 # Inside the engine the toolkit is called uei. Nucle's AI knows it as nucle, and the person sees neither, only plain words.
 
-TOOLKIT = {"Plant": "the plant simulator", "Part": "the 3D strength model", "Frame": "the frame model", "lightest": "the search for the lightest design", "shell_and_tube": "the heat exchanger model", "sheet": "the drawing", "flowsheet": "the flow diagram", "epanet": "the water network model", "input": "a value you can change", "mesh": "the 3D view", "plot": "the chart", "heatmap": "the coloured map", "result": "the results", "check": "the checks"}
+TOOLKIT = {"Plant": "the plant simulator", "Part": "the 3D strength model", "Frame": "the frame model", "lightest": "the search for the lightest design", "shell_and_tube": "the heat exchanger model", "sheet": "the drawing", "flowsheet": "the flow diagram", "epanet": "the water network model", "input": "a value you can change", "mesh": "the 3D view", "plot": "the chart", "heatmap": "the coloured map", "result": "the results", "check": "the checks", "ground": "the soil model", "concrete": "the concrete model", "wells": "the well model"}
 
 
 def every_text(thing, change, leave=()):
@@ -867,9 +868,13 @@ def carry_out(chat, name, given, tools, say):
                     lost = ", ".join(f"{v:g}" for v in lost)
                     done["summary"] += f"\nNot finished: the person asked for {lost}, which this design no longer works to. Never lower or drop a requirement to make a check pass. Put it back and change the design itself, then call design again now."
                     chat["unfinished"] += f" The design does not work to {lost}, which the person asked for."
-            if hollow := hollow_checks(code or ""):
-                done["summary"] += f"\nNot finished: the check {', '.join(hollow)[:300]} only looks at a value that was typed in, not at a result, so it proves nothing. Compare a computed result with the requirement and call design again now."
+            if hollow := (proof.empty_checks if chat.get("nucle") else hollow_checks)(code or ""):
+                done["summary"] += f"\nNot finished: the check {', '.join(hollow)[:300]} only looks at a value that was typed in, {'or compares a number with the same formula, ' if chat.get('nucle') else ''}not at a result, so it proves nothing. Compare a computed result with the requirement{', or with a second method that could disagree,' if chat.get('nucle') else ''} and call design again now."
                 chat["unfinished"] += f" The check {', '.join(hollow)[:300]} proves nothing, because it compares an input instead of a computed result."
+        only_diagram = {i["kind"] for i in done["show"]} <= {"sheet", "result", "step", "assume", "table"} and all(i.get("free") for i in done["show"] if i["kind"] == "sheet")
+        if done["ok"] and chat.get("nucle") and not only_diagram and not any(i["kind"] == "check" for i in done["show"]):
+            done["summary"] += "\nThe design is not finished: nothing in it checks the result. Add uei.check for every requirement and limit that decides the design, and for a second method, and call design again now."
+            chat["unfinished"] += " Nothing in the design checks its result against the requirements, the limits or a second method."
         if done["ok"] and chat.get("nucle"):
             sizes = [t for s in done["show"] if s["kind"] == "sheet" for t in s["items"] if t["t"] == "text" and (t.get("i") or t.get("n") is not None)]
             joined_ = {t["i"] for t in sizes if t.get("i")}
@@ -985,17 +990,43 @@ def filled(chat, text):
     return re.sub(r"\[\[([^\[\]]+)\]\]", lambda m: known.get(m[1].strip(), f"(the value of {m[1]})"), text)
 
 
+def doubtful(chat, text):
+    """What stands out in a solution without any AI: numbers that no calculation gave, and sums that do not add up."""
+    shown, last = [], None
+    for e in chat["events"]:
+        if e["kind"] == "design":
+            last = e["show"]
+        elif e["kind"] == "done" and not e.get("checking"):
+            shown.append(e["show"])
+    d, runs = current(chat), chat["turns"][-1]["runs"]
+    known = proof.known_numbers([t["ask"] for t in chat["turns"]], last or [], shown, [r["summary"] for r in runs], d["values"] if d else {}, [i["value"] for i in d["inputs"]] if d else [], files_note(chat), [t["answer"] for t in chat["turns"][:-1]])
+    loose, wrong, out = proof.loose_numbers(text, known), proof.slips(filled(chat, text)), ""
+    if wrong:
+        out += "\n\nThese sums in the solution do not seem to add up. Work each one out:\n- " + "\n- ".join(wrong)
+    if loose:
+        out += "\n\nThese numbers in the solution agree with nothing that was given or calculated. General facts can be right. A number that describes this design or this problem, but that nothing calculated, is a mistake even if it looks usual. Look at each one:\n- " + "\n- ".join(loose)
+    if not runs and not d and re.search(r"\d", text):
+        out += "\n\nThey did not calculate anything with a tool, so do not trust any of their numbers."
+    return out
+
+
 def second_opinion(chat, reply):
-    """Somebody else checks a solution before it is handed over. They solve the problem on their own first, unless it is a design, which has many right answers.
-    Returns whether they agree, and what they said."""
+    """Somebody else checks a solution before it is handed over. They always work on the problem alone first. For a design, which has many right answers,
+    they first only hear what was chosen, not what came out. Returns whether they agree, and what they said."""
     say = lambda **event: chat["events"].append({**event, "checking": True})
     turn, d = chat["turns"][-1], current(chat)
     prompt, tools = instructions(True, True)
     told = "\n\n".join(f'The person: {t["ask"]}' + (f'\nReply: {written(t["answer"])[0][:1500]}' if t is not turn and t["answer"] else "") for t in chat["turns"][-6:])
-    work = "The other engineer's solution:\n\n" + filled(chat, "\n\n".join(written(reply)))[:60_000] + (f'\n\nWhat their design gave:\n{d["summary"][:9000]}\n\nTheir script, only so that you can find a mistake in it:\n{d["code"][:30_000]}' if d else "")
+    work = "The other engineer's solution:\n\n" + filled(chat, "\n\n".join(written(reply)))[:60_000] + (f'\n\nWhat their design gave in the software:\n{d["summary"][:12000]}\n\nTheir script, only so that you can find a mistake in it:\n{d["code"][:30_000]}' if d else "")
     verdict = "\n\nCompare it with your own work, part by part. Begin your reply with one word: AGREE, if every answer is right and nothing that was asked is missing, or DISAGREE. After AGREE, say in one plain sentence what you checked and how. After DISAGREE, list each mistake: what is wrong, why, and what your calculation gives. Report only real mistakes that you have confirmed with a calculation."
-    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": f"The problem:\n{told}{files_note(chat)}\n\n" + (work + verdict if d else "Solve it on your own, with the run tool. Then state your answers with their units. You will see the other engineer's solution after that.")}]
-    seen, chat["checking"] = bool(d), True
+    if d:
+        chosen = "\n".join(f'- {n} = {v} {u}'.rstrip() for _, n, v, u in d["facts"]["inputs"])
+        first = f'The other engineer made a design for it, called "{d["title"]}", with these choices:\n{chosen or "- none that can be changed"}\nYou do not see their results yet. Work out on your own, in one or two scripts with the run tool, what decides whether such a design is right: the main sizes, flows, loads, stresses, heat, power, currents, margins or whatever governs it, and every requirement in the problem. Say also what such a design must have that is easily forgotten. Then state your numbers with their units. You will see their solution after that.'
+    else:
+        first = "Solve it on your own, with the run tool. Then state your answers with their units. You will see the other engineer's solution after that."
+    work += doubtful(chat, "\n\n".join(written(reply)))
+    messages = [{"role": "system", "content": prompt}, {"role": "user", "content": f"The problem:\n{told}{files_note(chat)}\n\n{first}"}]
+    seen, chat["checking"] = False, True
     for _ in range(12):
         chat["live"], chat["status"] = "", "Checking the solution another way"
         answer, calls = ask_model(chat, messages, tools)
@@ -1098,7 +1129,7 @@ def solve(chat, words, spot=""):
                 if doubt:
                     say(kind="note", text=doubt, bad=True)
                 if full and chat.get("simple"):
-                    say(kind="note", text="The better AI models were busy or used up, so a simpler one did part of this work. It makes more mistakes. It is worth asking again later.", bad=True)
+                    say(kind="note", text="The better AI models were busy or used up, so a simpler one did part of this work. It makes more mistakes, so do not rely on this answer yet. " + (f"The better ones are back in about {hours} hour{'s' if hours > 1 else ''}. Ask again then." if (hours := only_the_simplest()) else "Ask again later."), bad=True)
                 more = re.sub(r"^The design fails its own checks: .*?\.(?=\s|$)", "", chat["unfinished"]).strip()  # Failed checks are shown anyway.
                 if fresh and more:
                     say(kind="note", text=f"This design is not good enough yet, so do not use it. {more} Send \"try again\" to let UEI carry on.", bad=True)

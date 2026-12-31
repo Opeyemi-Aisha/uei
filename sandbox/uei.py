@@ -1,5 +1,6 @@
 """What UEI's AI uses inside a simulation: it drives real engineering programs and shows the results."""
 import base64
+import importlib
 import importlib.metadata
 import io
 import json
@@ -228,6 +229,13 @@ def lightest(*args, **options):
 def Plant(title, build, **settings):
     from plants import Plant as P
     return P(title, build, **settings)
+
+
+def __getattr__(name):
+    """uei.ground, uei.concrete and uei.wells are loaded when a script first uses them."""
+    if name in ("ground", "concrete", "wells"):
+        return importlib.import_module(name)
+    raise AttributeError(f"there is no uei.{name}")
 
 
 def shell_and_tube(**options):
@@ -656,7 +664,8 @@ def _describe():
 
 
 def _finish(error=None):
-    for module, name, package in (("cantera", "Cantera", "cantera"), ("CoolProp", "CoolProp", "CoolProp")):
+    more = (("pandapower", "pandapower", "pandapower"), ("control", "Python Control", "control"), ("fluids", "fluids", "fluids"), ("ht", "ht", "ht"), ("thermo", "thermo", "thermo"), ("sectionproperties", "sectionproperties", "sectionproperties")) if BRAND == "Nucle" else ()
+    for module, name, package in (("cantera", "Cantera", "cantera"), ("CoolProp", "CoolProp", "CoolProp"), *(m for m in more if m[1] in _touched)):
         if module in sys.modules and (module not in _ready or name in _touched):
             _record(name, importlib.metadata.version(package))
     used = [{"name": u["name"], "version": u["version"]} for u in _used.values()]
