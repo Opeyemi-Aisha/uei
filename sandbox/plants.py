@@ -1127,9 +1127,100 @@ class Plant:
     # ---------- Drawings ----------
 
     def drawing(self, title=None):
-        """The process flow diagram, then the piping and instrumentation diagrams with their lists."""
+        """The block flow diagram, the process flow diagram, then the piping and instrumentation diagrams with their lists."""
+        if uei.BRAND == "Nucle":
+            self.block(title)
         self.flow(title)
         self.pid(title)
+
+    def _say(self, s):
+        """What is known about one stream, for the person who clicks on it."""
+        goes = s.joins.goes if s.role == "return" else s.goes
+        known = [f"Stream {s.number}", f"from {s.source}" if s.source else "comes into the plant", f"to {goes}" if goes and goes != "recycle" and s.role != "product" else "leaves the plant"]
+        v, f = s.vapour, lambda x: f"{x:,.0f}" if abs(x) >= 1000 else f"{x:.3g}"
+        facts = [["Flow", f"{f(s.mass / 1000)} t/h, {f(s.total)} kmol/h"], ["Temperature", f"{s.T:.0f} °C"], ["Pressure", f"{s.P:.3g} bar"], ["State", "Gas" if v > .999 else "Liquid" if v < .001 else f"{100 * v:.0f} mol% gas, the rest liquid"]]
+        mix = sorted(((s.x(c), c) for c in s.n if s.x(c) > 5e-5), reverse=True)
+        facts += [[c, f"{100 * x:.3g} mol%"] for x, c in mix[:6]]
+        return {"name": s.end or s.name, "where": ", ".join(known), "facts": facts, "ask": [s.end or "", s.name] + ([s.source] if s.source else []) + (["@scale"] if self.goal and self.goal[0] is s else [])}
+
+    def _tell(self, u):
+        """What is known about one unit."""
+        out, names = u.outs[0], lambda many: ", ".join(dict.fromkeys(str(s.number) for s in many if s.number))
+        facts = [["Outlet", f"{out.T:.0f} °C, {out.P:.3g} bar"]]
+        if abs(u.heat) > 1e-6:
+            facts.append(["Heat added" if u.heat > 0 else "Heat removed", _MW(abs(u.heat))])
+        elif u.info.get("duty"):
+            facts.append(["Heat exchanged", _MW(abs(u.info["duty"]))])
+        if abs(u.power) > 1e-6:
+            facts.append(["Power", _MW(u.power) if u.power >= .1 else f"{u.power * 1000:.3g} kW"])
+        if u.by and abs(u.heat) > 1e-6:
+            facts.append(["Heated by" if u.heat > 0 else "Cooled by", u.by])
+        if u.size.get("text"):
+            facts += [["Size", u.size["text"]], ["Design", f"{u.size['T']:.0f} °C, {u.size['P']:.0f} bar"]]
+        return {"name": f"{u.tag}, {u.label}", "where": f"Streams in: {names(u.ins) or 'none'}. Streams out: {names(u.outs) or 'none'}", "facts": facts, "ask": [u.tag], "inputs": [u.input] if u.input else []}
+
+    def _about(self):
+        """The same for everything on the flow diagrams and P&IDs, by the name that it has there."""
+        out = {u.tag: self._tell(u) for u in self.units}
+        for s in self.real:
+            one = self._say(s)
+            for key in (str(s.number), f"in {s.number}", f"out {s.number}", s.end, s.name):
+                if key and key not in out:
+                    out[key] = one
+        return out
+
+    def block(self, title=None):
+        """The block flow diagram: the main steps, and what flows between them."""
+        main = {"reactor", "column", "psa", "furnace", "drum", "vessel", "compressor", "expander"}
+        find, goes = {u.tag: u for u in self.units}, lambda s: s.joins.goes if s.role == "return" else s.goes
+        after = {u.tag: [t for s in u.outs if s.total > 0 and s.role != "product" and (t := goes(s)) in find] for u in self.units}
+        home = {u.tag: u.tag for u in self.units if u.kind in main} or {u.tag: u.tag for u in self.units}
+
+        def ahead(s, seen=()):  # The step that a stream is on its way to. In an exchanger each side goes its own way.
+            t = None if s.role == "product" else goes(s)
+            if t in home or t not in find or t in seen:
+                return home.get(t)
+            u = find[t]
+            outs = [u.outs[u.ins.index(s)]] if u.kind == "exchanger" and len(u.ins) == len(u.outs) == 2 and s in u.ins else sorted(u.outs, key=lambda o: -o.mass)
+            return next((h for o in outs if o.total > 0 and (h := ahead(o, (*seen, t)))), None)
+
+        def behind(u, seen=()):
+            return next((h for s in sorted(u.ins, key=lambda s: -s.mass) if s.source in find and s.source not in seen and (h := home.get(s.source) or behind(find[s.source], (*seen, u.tag)))), None)
+        # Heaters, coolers, mixers, pumps and valves belong to the step that they serve: the next one, or else the one before.
+        more = {u.tag: next((h for s in u.outs if s.total > 0 and (h := ahead(s))), None) or behind(u) for u in self.units if u.tag not in home}
+        home.update({k: v for k, v in more.items() if v})
+        for u in self.units:
+            home.setdefault(u.tag, u.tag)
+        same = lambda a, b: a.kind == b.kind == "compressor" and len(set(after[a.tag])) == 1
+        for u in self.units:  # Compressors one after the other are one step.
+            for t in after[u.tag]:
+                if home[u.tag] != home[t] and same(find[home[u.tag]], find[home[t]]) and home[u.tag] == u.tag and home[t] == t:
+                    old = home[u.tag]
+                    home.update({k: home[t] for k, v in home.items() if v == old})
+        steps = {}
+        for u in self.units:
+            steps.setdefault(home[u.tag], []).append(u)
+        boxes, arrows = [], {}
+        for tag, many in steps.items():
+            u = find[tag]
+            out, tags = u.outs[0], [m.tag for m in many]
+            words = f"{out.T:.0f} °C, {out.P:.3g} bar" if u.kind != "compressor" else f"to {out.P:.3g} bar"
+            heat, power = sum(m.heat for m in many), sum(m.power for m in many)
+            boxes.append({"id": tag, "label": u.label, "note": words + "\n" + (", ".join(tags) if len(tags) <= 3 else f"{tags[0]} and {len(tags) - 1} more"), "ask": tags, "where": f"This step holds {', '.join(f'{m.tag} ({m.label})' for m in many)}"[:160],
+                          "facts": [["Outlet", f"{out.T:.0f} °C, {out.P:.3g} bar"], *([["Heat added" if heat > 0 else "Heat removed", _MW(abs(heat))]] if abs(heat) > .001 else []), *([["Power", _MW(power)]] if abs(power) > .001 else [])], "inputs": list(dict.fromkeys(m.input for m in many if m.input))})
+        for s in self.real:
+            a = home.get(s.source) if s.source else s.end
+            b = s.end if s.role == "product" else home.get(goes(s))
+            if a and b and a != b:
+                arrows.setdefault((a, b), []).append(s)
+        ends = {s.end: f"{s.end} " if s.end in find else s.end for s in (*self.feeds, *self.products)}  # A stream and a unit never share a name.
+        tons, lines = lambda m: f"{m / 1000:.3g} t/h" if m < 1e6 else f"{m / 1000:,.0f} t/h", []
+        for (a, b), many in sorted(arrows.items(), key=lambda x: min(s.role in ("return", "feed", "product") for s in x[1])):
+            big = max(many, key=lambda s: s.mass)
+            outside = big.role in ("feed", "product")
+            lines.append({"from": ends.get(a, a) if a not in find else a, "to": ends.get(b, b) if b not in find else b, "label": "" if outside or re.sub(r" outlet$", "", big.name) in (*find, *(u.label for u in self.units)) else big.name, "note": tons(sum(s.mass for s in many)),
+                          "about": self._say(big) if len(many) == 1 else {"name": " and ".join(dict.fromkeys(s.name for s in many[:3])), "facts": [[f"Stream {s.number}", f"{tons(s.mass)}, {s.T:.0f} °C, {s.P:.3g} bar"] for s in many[:8]], "ask": []}})
+        uei.blocks(f"{title or self.title}, block flow diagram", boxes, lines, notes=["Each block is one step of the plant. The flow diagram shows every item of equipment."], about={b["id"]: {"facts": b["facts"], "inputs": b["inputs"]} for b in boxes})
 
     def flow(self, title=None):
         """The process flow diagram. A large plant, or one with several recycles, is drawn as a main line and its services."""
@@ -1147,7 +1238,7 @@ class Plant:
             b = f"out {s.number}" if s.role == "product" else s.joins.goes if s.role == "return" else s.goes
             if a and b and b != "recycle":
                 streams.append({"id": str(s.number), "from": a, "to": b, "tone": "hot" if s.T > 250 else "cold" if s.vapour < .5 else None})
-        uei.flowsheet(f"{title or self.title}, process flow diagram", units, streams, notes=["Numbers in the diamonds are the streams of the stream table."])
+        uei.flowsheet(f"{title or self.title}, process flow diagram", units, streams, notes=["Numbers in the diamonds are the streams of the stream table."], **({"about": self._about()} if uei.BRAND == "Nucle" else {}))
 
     @staticmethod
     def _drawn(u):
@@ -1169,7 +1260,7 @@ class Plant:
         for n, page in enumerate(pages, 1):
             what = "main line" if n <= math.ceil(len(line) / size) else "services"
             d = Sheet(f"{title}, flow diagram {n} of {len(pages)}: {what}" if len(pages) > 1 else f"{title}, process flow diagram")
-            d.free = True
+            d.free, d.about = True, self._about()
             at = {t: (57 + 74 * (k % wide), 240 - 82 * (k // wide)) for k, t in enumerate(page)}
             half = {t: [v * .42 for v in UNITS[self._drawn(find[t])["kind"]][:2]] for t in page}
             place = lambda t: f"{t}, sheet {sheet_of[t]}" if sheet_of[t] != n else t

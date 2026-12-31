@@ -769,6 +769,8 @@ def make_design(chat, title, change, code, values, who, again=False):
         used = {i["key"]: i["value"] for i in done["inputs"] if str(i["value"]) != str(i["first"])}
         try:
             editing.link(done["show"], done["inputs"], bool(chat.get("nucle")))
+            if chat.get("nucle"):
+                editing.describe(done["show"], done["inputs"], code)
         except Exception as error:  # The drawing can still be shown and changed in other ways.
             print(f"The sizes on a drawing could not be joined to their values: {error!r}", file=sys.stderr)
         old, facts = current(chat), editing.keep(done)
@@ -790,6 +792,7 @@ def make_design(chat, title, change, code, values, who, again=False):
             chat["at_design"] = len(chat["designs"]) - 1
         if chat.get("nucle"):
             current(chat)["places"] = arrange.places(done["show"])
+            current(chat)["pictures"] = [i["title"] for i in done["show"] if i["kind"] in ("sheet", "sketch", "plot")]
             more = {**{k: current(chat)[k] for k in ("from", "when", "solution", "verified")}, "layout": current(chat).get("layout")}
         chat["events"].append({"kind": "design", "title": title, "change": change, "by": who, "version": chat["at_design"] + 1, "effect": effect, "code": code, **more, **{k: done[k] for k in ("show", "files", "used", "inputs")}})
     return done
@@ -825,8 +828,10 @@ def carry_out(chat, name, given, tools, say):
             raise ValueError("code must be a Python script")
         say(kind="run", title=title, code=code)
         chat["status"] = "Running the simulation"
-        done = compute(chat, code)
-        if chat.get("nucle") and done["ok"] and not chat.get("checking") and any(i["kind"] in ("sheet", "sketch", "mesh") for i in done["show"]):
+        # A diagram belongs to the answer, so the person must be able to click and move it.
+        lasting = chat.get("nucle") and not chat.get("checking") and not current(chat) and re.search(r"\buei\.blocks\(", code)
+        done = make_design(chat, title, "First version", code, {}, "UEI") if lasting else compute(chat, code)
+        if not lasting and chat.get("nucle") and done["ok"] and not chat.get("checking") and any(i["kind"] in ("sheet", "sketch", "mesh") for i in done["show"]):
             chat["drawn"] = {"title": title, "code": code}
             if not current(chat):
                 done["summary"] += "\nThis drew something, but the person cannot change what run draws. Call design with the complete script, with its sizes and requirements as uei.input."
@@ -870,6 +875,8 @@ def carry_out(chat, name, given, tools, say):
             joined_ = {t["i"] for t in sizes if t.get("i")}
             if not any(i["kind"] == "sheet" for i in done["show"]):
                 lack = "" if "uei.match(" in (code or "") else "there is no drawing that the person can change. Draw it with uei.sheet and v.dim"
+            elif all(i.get("free") for i in done["show"] if i["kind"] == "sheet"):  # Diagrams have no sizes.
+                lack = ""
             elif not re.search(r"uei\.(Plant|shell_and_tube|Frame|Part|lightest|flowsheet|epanet)\(", code or "") and len(joined_) < min(3, len(done["inputs"])):
                 lack = f"only {len(joined_)} of the {len(sizes)} sizes on the drawing belong to a value that the person can change. Make the main sizes uei.input values and draw them with v.dim(..., input=key)"
             else:
@@ -935,10 +942,46 @@ def written(reply):
     return ("", reply.strip()) if re.search(r"(?m)^#{1,3} \S", reply) else (reply.strip(), "")
 
 
+# A diagram made of characters, inside a block of code: lines with arrows, bars and boxes.
+DRAWN = re.compile(r"-{2,}>|<-{2,}|={2,}>|<={2,}|-{3,}|[+|]-{2,}|-{2,}[+|]|^[\s|v^V/\\+]+$|[─│┌┐└┘├┤┬┴┼═║►◄▶◀▲▼↓↑]|\[[^\]]+\]\s*[-=→]", re.M)
+
+
+ARROWS = re.compile(r"-{2,}>|<-{2,}|={2,}>|\+-{2,}|-{2,}\+|^[\s|v^V/\\+]+$|[─│┌┐└┘├┤►◄▼▲]")
+
+
+def typed_diagrams(text):
+    """The blocks of code in a solution that are really diagrams."""
+    out = []
+    for m in re.finditer(r"(?ms)^[ \t]*(```|~~~)[ \t]*(\w*)[^\n]*\n(.*?)(?:^[ \t]*\1|\Z)", text):
+        lines = [line for line in m[3].split("\n") if line.strip()]
+        if m[2].lower() in ("mermaid", "dot", "graphviz", "plantuml") or (len(lines) >= 2 and sum(bool(DRAWN.search(line)) for line in lines) >= .4 * len(lines)):
+            out.append(m[0])
+    rest = text
+    for block in out:
+        rest = rest.replace(block, "\n\n")
+    for part in re.split(r"\n[ \t]*\n", rest):  # Some are not even marked as code.
+        lines = [line for line in part.split("\n") if line.strip()]
+        if len(lines) >= 3 and "```" not in part and "$$" not in part and not any(re.match(r"\s*\|.*\|\s*$", line) and line.count("|") > 2 for line in lines) and sum(bool(ARROWS.search(line)) for line in lines) >= .6 * len(lines):
+            out.append(part)
+    return out
+
+
+def pictured(chat, text):
+    """Put the real diagram where the AI typed one with characters. Returns the text, and whether a typed one is left."""
+    titles = (current(chat) or {}).get("pictures") or []
+    typed = typed_diagrams(text)
+    best = next((t for t in titles if "block flow diagram" in t), None) or next((t for t in titles if "flow diagram" in t), None) or (titles[0] if titles and "uei.blocks(" in current(chat)["code"] else None)
+    for n, block in enumerate(typed):
+        if best:
+            text = text.replace(block, f"[[Diagram: {best}]]" if n == 0 and f"[[Diagram: {best}]]" not in text else "", 1)
+    return text, bool(typed) and not best
+
+
 def filled(chat, text):
     """The written solution with its live values put in."""
     d = current(chat)
     known = {n: f"{v} {u}".strip() for n, v, u in (d["facts"]["results"] if d else [])} | {n: f"{v} {u}".strip() for _, n, v, u in (d["facts"]["inputs"] if d else [])}
+    text = re.sub(r"\[\[(?:Diagram|Drawing|Chart):\s*([^\[\]]+)\]\]", r"(The person sees the picture \1 here.)", text, flags=re.I)
     return re.sub(r"\[\[([^\[\]]+)\]\]", lambda m: known.get(m[1].strip(), f"(the value of {m[1]})"), text)
 
 
@@ -994,7 +1037,7 @@ def solve(chat, words, spot=""):
         chat["turns"].append(turn)
         chat["unfinished"], fresh, sent_back = "", not current(chat), 0
         chat["fresh"], chat["met"], checks, doubt, proof = fresh, set(), 0, "", ""
-        chat.update(waited=0, simple=False, checking=False, drawn=None)
+        chat.update(waited=0, simple=False, checking=False, drawn=None, typed=False)
         for _ in range(40 if chat.get("nucle") else 16):
             chat["live"] = ""
             reply, calls = ask_model(chat, messages, tools)
@@ -1019,6 +1062,14 @@ def solve(chat, words, spot=""):
                         continue
                     make_design(chat, drawn["title"], "First version", drawn["code"], {}, "UEI")  # Never leave the person with only a picture.
                 short, full = written(reply) if chat.get("nucle") else (reply, "")
+                if chat.get("nucle"):  # A diagram is drawn, never typed.
+                    (short, a), (full, b) = pictured(chat, short), pictured(chat, full)
+                    if (a or b) and not chat["typed"]:
+                        chat["typed"] = True
+                        chat["status"] = "Drawing the diagram"
+                        messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": "[Not finished yet, and the person has not seen that answer. You typed a diagram with characters. Nobody can read, click or change that. Draw it with uei.blocks" + (", by adding it to the script of the design with the design tool" if current(chat) else ", with the design tool") + ". Then send the whole answer again, with [[Diagram: its title]] on a line of its own where the typed one was.]"}]
+                        continue
+                    reply = f"{short}\n\n=== SOLUTION ===\n{full}" if full else short
                 if full and re.search(r"\d|\[\[", full):  # Nobody relies on a solution that was only worked out once.
                     say(kind="draft", solution=full)
                     try:

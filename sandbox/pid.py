@@ -195,12 +195,16 @@ def draw(p, title, per=3):
     if now:
         pages.append(now)
     where = {u.tag: k for k, page in enumerate(pages, 1) for u, _ in page}
-    kept = {}
+    kept, details = {}, p._about()
     count, instruments, trips, reliefs, lines = [100], [], [], [], {}
     for k, s in enumerate(p.real, 1):
         many, d, speed = line_size(s)
         code = f'{d:g}"-{service(s)}-{1000 + s.number}-{rating(max(s.P * 1.1, s.P + 2), s.T + 30)}'
         lines[s.number] = (f"{many} × {code}" if many > 1 else code, s, many, d, speed)
+
+        if str(s.number) in details:
+            one = details[str(s.number)]
+            details[code] = {**one, "name": f"Line {1000 + s.number}, {one['name']}", "facts": [*one["facts"][:4], ["Pipe", lines[s.number][0]], ["Speed", f"{speed:.3g} m/s"], *one["facts"][4:]]}
 
     def loop():
         count[0] += 1
@@ -215,7 +219,7 @@ def draw(p, title, per=3):
     for n, spread in enumerate(pages, 1):
         page = [u for u, _ in spread]
         sheet = Bigger(f"{title}, P&ID {n} of {len(pages)}")
-        sheet.free = True
+        sheet.free, sheet.about = True, details
         g, xs = Page(sheet, p), [100 + 112 * i for _, i in spread]
         joined = [next((s for s in a.outs if s.total > 0 and (s in b.ins or s.goes == b.tag)), None) for a, b in zip(page, page[1:])]
         for i, (u, x) in enumerate(zip(page, xs)):

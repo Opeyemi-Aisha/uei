@@ -27,7 +27,7 @@ class Sheet:
     """Everything here is in millimetres from the bottom left of a 420 by 297 sheet."""
 
     def __init__(self, title):
-        self.title, self.items, self.notes, self.views, self.free = uei._short(title, 90), [], [], [], False
+        self.title, self.items, self.notes, self.views, self.free, self.about = uei._short(title, 90), [], [], [], False, {}
 
     def add(self, **item):
         uei._need(len(self.items) < 6000, "the drawing has too many lines")
@@ -102,7 +102,7 @@ class Sheet:
             self.text(15, 14 + 6 * (len(self.notes[:5]) - 1 - i), n, 2.5)
         for i in self.items[drawn:]:
             i["x0"] = 1  # The frame, title block and notes are not part of the design.
-        uei._add({"kind": "sheet", "title": self.title, "items": self.items, "views": self.views, **({"free": True} if self.free else {})})  # free: a diagram, on which things may be moved about.
+        uei._add({"kind": "sheet", "title": self.title, "items": self.items, "views": self.views, **({"free": True} if self.free else {}), **({"about": self.about} if self.about and uei.BRAND == "Nucle" else {})})  # free: a diagram, on which things may be moved about.
         if not keep:
             return self._dxf()
         uei._keep(f"{name or self.title}.dxf".replace(" ", "_"), self._dxf())

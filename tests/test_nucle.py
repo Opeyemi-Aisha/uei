@@ -66,10 +66,12 @@ class Stand(Quiet):
         elif "plant" in words and not done: tool("design", title="Methanol plant", change="First version", code=scripts.METHANOL.replace("uei.", "nucle."))
         elif "measured" in words and not done: tool("design", title="Step test", change="First version", code=MATCHED.replace("uei.", "nucle."))
         elif "move" in words and not done: tool("arrange", moves=[{"sheet": "P&ID 1", "thing": "K-101", "right": 10, "up": 12}, {"sheet": "flow diagram", "thing": "stream 2", "right": 0, "up": 9}] if "nowhere" not in words else [{"sheet": "P&ID 1", "thing": "X-9", "right": 1, "up": 1}])
+        elif "tuning" in m[1]["content"]: tool("design", title="Loop", change="First version", code=LOOPCODE) if m[-1]["content"].startswith("[Not finished yet") else talk(FULL.replace("## The idea", "## The idea\n\n" + ART if not done else "## The idea\n\n[[Diagram: Temperature control loop]]", 1))
         elif "unsure" in words: tool("ask", message="Two things decide the size.", questions=[{"question": "How much must it carry?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
         elif "design" in words and not done: tool("plan", disciplines=["Process", "Mechanical"], steps=["Understand the problem", "Configure the design in uei.Plant with nucle.shell_and_tube and\nuei parts", "Size it", "Check it"], find="The size that does the job, and proof that it works.")
         elif "design" in words and len(done) == 1: tool("design", title="Heat exchanger", change="First version", code=(PART if "part" in words else scripts.COOLER).replace("uei.", "nucle."))
         elif "study" in words and not done: tool("run", title="Compare", code='uei.plot("Two curves", [0,1,2,3], {"A": [0,1,4,9], "B": [0,2,4,6]}, "time, s", "distance, m"); uei.result("Largest", 9.0, "m")')
+        elif "plant" in m[1]["content"]: talk(FULL.replace("## The", "## Layout\n\n" + ART + "\n\n## The", 1))
         else: talk(DESIGNED if "design" in words and "part" not in words else FULL)
 
 
@@ -81,6 +83,8 @@ import numpy as np
 m = uei.match("Step test", d["Time"], d["Temperature"], model, {"Gain": (1, .1, 20, "°C per %"), "Time constant": (1, .1, 100, "min"), "Dead time": (1, 0, 30, "min")}, "time, min", "temperature, °C", unit="°C")
 '''
 MEASURED = "Time, min;Temperature, °C\n" + "\n".join(f"{t/2:g};{20 + (12 * (1 - 2.718281828 ** (-(t/2 - 4) / 9)) if t > 8 else 0) + [.1, -.08, .03, -.05][t % 4]:.3f}".replace(".", ",") for t in range(121))
+ART = '```\n             +------------------------------------+\n             |            Recycle Gas             |\nCO2 Feed --> [K-101] --+                          |\n (1.5 bar)  (Compressor) |                        |\n                       +--> [MIX-101] --> [R-101] --> [V-101]\nH2 Feed ---> [K-102] --+   (Fresh Mix)\nPurge Gas <------------- [SPL-101] <------------- [V-101]\n```'
+LOOPCODE = 'nucle.blocks("Temperature control loop", ["PI controller", "Steam valve", "Heater tank", "Sensor"], [("Setpoint", "PI controller", "80 °C"), ("PI controller", "Steam valve"), ("Steam valve", "Heater tank", "steam"), ("Heater tank", "Sensor"), ("Sensor", "PI controller", "measured value")]); nucle.result("Gain", 2.0)'
 PART = scripts.BRACKET
 # What a careless AI does: a study with a drawing, and no value that can be changed.
 PICTURE = '''
@@ -161,7 +165,13 @@ if __name__ == "__main__":
         _, e = follow(call("/api/edit", {"chat": again, "values": {}, "version": 1, "again": True, "from": "nucle"}, ada)); assert e[0]["version"] == 1 and length(e[0]) not in (3, 5)
         old = json.loads(kept["body"]); size = len(kept["body"]); assert size < 120_000, size
         # Things on the diagrams can be moved by hand or by words. That is a version too, and it stays with the later ones.
-        eve = token("eve"); four, e = follow(ask("a plant", eve)); d = next(x for x in e if x["kind"] == "design"); assert d["layout"] is None and any(s.get("free") for s in d["show"])
+        eve = token("eve"); four, e = follow(ask("a plant", eve)); d = next(x for x in e if x["kind"] == "design")
+        # A block flow diagram comes with every plant, and stands in the text where the AI typed one with characters
+        assert d["show"][next(i for i, s in enumerate(d["show"]) if s["kind"] == "sheet")]["title"] == "Methanol plant, block flow diagram" and "[[Diagram: Methanol plant, block flow diagram]]" in e[-1]["solution"] and "-->" not in e[-1]["solution"], e[-1]
+        about = {s["title"].split(", ")[1]: s["about"] for s in d["show"] if s["kind"] == "sheet" and s.get("about")}; pfd = about["process flow diagram"]
+        assert pfd["in 1"]["name"] == "Synthesis gas" and "inputs" not in pfd["in 1"] and pfd["9"]["inputs"] == ["loop_pressure", "purge"] and pfd["1"]["facts"] != pfd["5"]["facts"] and pfd["S-101"]["inputs"] == ["purge"], pfd
+        _, x = follow(ask("tuning of a loop", eve)); assert [i["kind"] for i in x if not i.get("checking")] == ["run", "design", "done", "draft", "verified", "answer"] and "[[Diagram: Temperature control loop]]" in x[-1]["solution"] and "-->" not in x[-1]["solution"], x
+        assert d["layout"] is None and any(s.get("free") for s in d["show"])
         put = lambda to, layout, who=eve, chat=four, base=1: call("/api/arrange", {"chat": chat, "version": base, "to": to, "at": 5, "layout": layout, "from": "nucle"}, who)
         mine = {"P&ID 1": {"m": {"K-101": [20, 0]}, "r": {"1003": {"p": [[1, 2], [3, 2]], "e": [[0, 0], [0, 0]]}}}}
         assert put(2, mine)[0] == 200 and put(2, mine)[0] == 200 and put(4, mine)[0] == 400 and put(1, mine)[0] == 400 and put(3, mine, ben)[0] == 404 and put(3, {"a": {"m": {"b": [1, "x"]}}})[0] == 400 and put(3, [1])[0] == 400

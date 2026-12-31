@@ -8,8 +8,8 @@ WIDE, HIGH = 420, 297
 
 def key(title):
     """The short name of a sheet, which stays the same when the design is worked out again."""
-    found = re.search(r"P&ID \d+|flow diagram \d+", title)
-    return found[0] if found else "flow diagram"
+    found = re.search(r"P&ID \d+|block flow diagram|flow diagram \d+|flow diagram", title)
+    return found[0] if found else title.split(", ")[-1][:50]
 
 
 def places(show):

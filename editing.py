@@ -36,6 +36,153 @@ def read_size(text):
     return float(number) * LENGTH[unit], .5001 * 10 ** -digits * LENGTH[unit], float(number), unit
 
 
+def belongs(code):
+    """Which values each named thing in a script uses: {name in the script: [keys of its values]}. A name can hold * for a part that is worked out.
+    It follows the values through the script, but not through other things: what a compressor receives belongs to the unit before it."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return {}
+    functions = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    scope, values, objects, out = {}, {}, set(), {}
+
+    def visit(node, inside):
+        for child in ast.iter_child_nodes(node):
+            scope[child] = inside
+            visit(child, child.name if isinstance(child, ast.FunctionDef) else inside)
+    visit(tree, "")
+    nodes = list(scope)
+    root = lambda n: root(n.value) if isinstance(n, (ast.Attribute, ast.Subscript, ast.Starred)) else root(n.func) if isinstance(n, ast.Call) else n.id if isinstance(n, ast.Name) else None
+    local = lambda name, inside: (inside, name) if (inside, name) in values or (inside, name) in objects else ("", name)
+    ends = lambda t: [e for x in t.elts for e in ends(x)] if isinstance(t, (ast.Tuple, ast.List)) else [root(t)]
+
+    def is_input(call):
+        return isinstance(call.func, ast.Attribute) and call.func.attr == "input" and root(call.func) in ("uei", "nucle")
+
+    def closed(call, inside):  # A call that makes or draws a thing. Its result is a thing, not a value.
+        name = root(call.func)
+        return isinstance(call.func, ast.Attribute) and not is_input(call) and (name in ("uei", "nucle") or local(name, inside) in objects)
+
+    def used(node, inside):
+        if isinstance(node, ast.Call):
+            if is_input(node):
+                words = [a.value for a in node.args[:1] if isinstance(a, ast.Constant)] + [k.value.value for k in node.keywords if k.arg == "key" and isinstance(k.value, ast.Constant)]
+                return {re.sub(r"\W+", "_", str(words[-1]).lower()).strip("_")} if words else set()
+            if closed(node, inside):
+                return set()
+        if isinstance(node, ast.Name):
+            return values.get(local(node.id, inside), set())
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and local(root(node), inside) in objects:
+            return set()
+        return set().union(*(used(n, inside) for n in ast.iter_child_nodes(node))) if any(True for _ in ast.iter_child_nodes(node)) else set()
+
+    def learn(name, inside, more, thing=False):
+        if name is None:
+            return False
+        if thing:
+            fresh = (inside, name) not in objects
+            objects.add((inside, name))
+            return fresh
+        old = values.setdefault((inside, name), set())
+        fresh = not more <= old
+        old |= more
+        return fresh
+    for _ in range(12):
+        moved = False
+        for n in nodes:
+            inside = scope[n]
+            if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and n.value is not None:
+                thing = isinstance(n.value, ast.Call) and closed(n.value, inside) or isinstance(n.value, (ast.Attribute, ast.Name)) and local(root(n.value), inside) in objects
+                for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                    if isinstance(t, (ast.Tuple, ast.List)) and isinstance(n.value, (ast.Tuple, ast.List)) and len(t.elts) == len(n.value.elts):
+                        for a, b in zip(t.elts, n.value.elts):
+                            for name in ends(a):
+                                moved |= learn(name, inside, used(b, inside), isinstance(b, ast.Call) and closed(b, inside))
+                        continue
+                    for name in ends(t):
+                        moved |= learn(name, inside, used(n.value, inside), thing)
+            elif isinstance(n, (ast.For, ast.comprehension)):
+                for name in ends(n.target):
+                    moved |= learn(name, inside, used(n.iter, inside))
+            elif isinstance(n, ast.NamedExpr):
+                moved |= learn(n.target.id, inside, used(n.value, inside))
+            elif isinstance(n, ast.Call):
+                build = next((functions[a.id] for a in n.args if isinstance(a, ast.Name) and a.id in functions), None) if closed(n, inside) else None
+                f = build or (functions.get(n.func.id) if isinstance(n.func, ast.Name) else None)
+                if f:
+                    names = [a.arg for a in (*f.args.posonlyargs, *f.args.args)]
+                    if build and names:
+                        moved |= learn(names[0], f.name, set(), True)
+                    for name, a in () if build else zip(names, n.args):
+                        moved |= learn(name, f.name, used(a, inside), isinstance(a, ast.Name) and local(a.id, inside) in objects)
+                    for k in n.keywords:
+                        if k.arg in {*names, *(a.arg for a in f.args.kwonlyargs)}:
+                            moved |= learn(k.arg, f.name, used(k.value, inside))
+        if not moved:
+            break
+    for n in nodes:
+        if not (isinstance(n, ast.Call) and closed(n, scope[n])) or n.func.attr in ("result", "step", "check", "assume", "table", "plot", "log", "match", "heatmap"):
+            continue
+        mine = set().union(*(used(a, scope[n]) for a in (*n.args, *(k.value for k in n.keywords))))
+        words = ["@scale"] if n.func.attr == "scale" else []
+        for a in (*n.args, *(k.value for k in n.keywords if k.arg in ("part", "tag", "name", "label", "id"))):
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                words.append(a.value)
+            elif isinstance(a, ast.JoinedStr):
+                words.append("".join(str(v.value) if isinstance(v, ast.Constant) else "*" for v in a.values))
+        for w in words:
+            if mine and len(w.strip("* ")) > 1:
+                out.setdefault(w.lower(), set()).update(mine)
+    for n in nodes:  # Things given as {"id": ..., ...}, such as the units of a diagram.
+        if isinstance(n, ast.Dict):
+            pairs = {k.value: v for k, v in zip(n.keys, n.values) if isinstance(k, ast.Constant)}
+            name = pairs.get("id")
+            if isinstance(name, ast.Constant) and (mine := set().union(*(used(v, scope[n]) for v in pairs.values()))):
+                out.setdefault(str(name.value).lower(), set()).update(mine)
+    return out
+
+
+def describe(show, inputs, code):
+    """Give everything with a name on the drawings its own details: what is known about it, and only the values that belong to it."""
+    owns, order = belongs(code), [i["key"] for i in inputs]
+    tables = [t for t in show if t["kind"] == "table" and t["columns"]]
+    say = lambda v: short(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else str(v)
+
+    def values(names):
+        found = set()
+        for name in names:
+            name = str(name).lower()
+            found |= owns.get(name, set()) if name else set()
+            for w, keys in owns.items():
+                if "*" in w and name and re.fullmatch(".+".join(map(re.escape, w.split("*"))), name):
+                    found |= keys
+        return found
+    for sheet in (s for s in show if s["kind"] == "sheet"):
+        about, parts = sheet.setdefault("about", {}), list(dict.fromkeys(i["part"] for i in sheet["items"] if i.get("part") and not i.get("x0")))
+        for part in {**dict.fromkeys(parts), **dict.fromkeys(about)}:
+            one = about.setdefault(part, {})
+            keys = {*(one.pop("inputs", None) or []), *values(one.pop("ask", None) or [part, one.get("name", "")]), *(i["i"] for i in sheet["items"] if i.get("part") == part and i.get("i"))}
+            if not keys:  # A value named after the part, such as "Tube length" for the tubes.
+                stems = {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", part.lower())}
+                keys = {i["key"] for i in inputs if stems & {w.rstrip("s") for w in re.findall(r"[a-z]{4,}", i["name"].lower())}} if stems else set()
+            if keys & set(order):
+                one["inputs"] = [k for k in order if k in keys][:8]
+            if not one.get("facts"):  # A table that has a line for this part knows more about it.
+                for t in tables:
+                    row = next((r for r in t["rows"] if r and str(r[0]).strip().lower() == part.lower()), None)
+                    if row and not part.isdigit():
+                        one["facts"] = [[c, say(v)] for c, v in zip(t["columns"][1:], row[1:]) if str(v).strip()][:8]
+                        break
+            if not one.get("facts"):
+                one.pop("facts", None)
+            if not one:
+                del about[part]
+        for name in [n for n in about if n not in parts]:
+            del about[name]
+        if not about:
+            del sheet["about"]
+
+
 def link(show, inputs, everything=False):
     """Join each size on the drawings to the value behind it, so that the person can change it there.
     A size that the script did not join itself is joined when exactly one value of the design has that size."""

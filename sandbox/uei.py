@@ -133,10 +133,38 @@ def sheet(title):
     return Sheet(title)
 
 
-def flowsheet(title, units, streams, instruments=(), notes=()):
+def flowsheet(title, units, streams, instruments=(), notes=(), about=None):
     """Process flow diagram with standard symbols, laid out automatically."""
     from sheets import flowsheet as draw
     s = draw(title, units, streams, instruments)
+    s.about = about or {}
+    s.notes += [_short(n, 150) for n in notes]
+    s.done()
+
+
+def blocks(title, blocks, arrows, notes=(), about=None):
+    """A block diagram of anything: a process, a control loop, a power system, a machine, a method."""
+    from blocks import draw
+    boxes = [{"id": b} if isinstance(b, str) else dict(b) for b in (blocks.values() if isinstance(blocks, dict) else blocks)]
+    _need(1 <= len(boxes) <= 28, "a block diagram has 1 to 28 blocks. Join small steps into one block")
+    known = {str(b["id"]): (str(b.get("label") or b["id"]), str(b.get("note") or "")) for b in boxes}
+    _need(len(known) == len(boxes), "two blocks have the same id")
+    lines = []
+    for n, a in enumerate(arrows, 1):
+        a = dict(zip(("from", "to", "label", "note"), a)) if isinstance(a, (list, tuple)) else dict(a)
+        a = {**a, "id": f"arrow {n}", "from": str(a["from"]), "to": str(a["to"])}
+        _need(a["from"] in known or a["to"] in known, f"the arrow from {a['from']} to {a['to']} touches no block. The blocks are {', '.join(known)}")
+        lines.append(a)
+    _need(len(lines) <= 60, "a block diagram has at most 60 arrows")
+    s = draw(title, known, lines)
+    name = lambda x: known[x][0] if x in known else x
+    for b in boxes:
+        s.about[str(b["id"])] = {"name": _short(b.get("label") or b["id"], 80), "facts": [["", _short(t, 80)] for t in str(b.get("note") or "").split("\n") if t], "ask": [str(b["id"]), str(b.get("label") or ""), *map(str, b.get("ask", ()))], "inputs": [b["input"]] if b.get("input") else [], **({"where": _short(b["where"], 200)} if b.get("where") else {})}
+    for a in lines:
+        outside = a["from"] if a["from"] not in known else a["to"] if a["to"] not in known else ""
+        s.about[a["id"]] = {"name": _short(outside or a.get("label") or "Arrow", 80), "where": _short(f"From {name(a['from'])} to {name(a['to'])}", 200), "facts": [["", _short(a[k], 80)] for k in ("label", "note") if a.get(k) and (outside or k == "note")], "ask": [outside, *map(str, a.get("ask", ()))], "inputs": [a["input"]] if a.get("input") else [], **(a.get("about") or {})}
+    for x, more in (about or {}).items():
+        s.about.setdefault(x, {}).update(more)
     s.notes += [_short(n, 150) for n in notes]
     s.done()
 
