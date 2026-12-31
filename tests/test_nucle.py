@@ -138,7 +138,17 @@ if __name__ == "__main__":
         # Nobody can use another person's chat, and the PoC's page cannot either
         assert ask("mine", ben, chat=two)[0] == 404 and call("/api/chat", {"text": "x", "chat": two})[0] == 404 and call("/api/edit", {"chat": two, "values": {"tube_length": 3}})[0] == 404
         _, e = follow(call("/api/edit", {"chat": two, "values": {"tube_length": 3.0}, "from": "nucle"}, ada)); assert e[0]["version"] == 2
-        kept = call(f"/api/save?id={two}")[1]; again, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, ada)); assert [x["kind"] for x in e] == ["design"]
+        assert e[0]["change"] == "Tube length 4 to 3 m" or e[0]["change"].startswith("Tube length"), e[0]["change"]
+        assert "[[Heat duty]]" in e[0]["solution"] and e[0]["from"] == 1, "a version keeps its solution"
+        # Going back and changing something else throws nothing away
+        assert call("/api/back", {"chat": two, "version": 1}, ada)[0] == 200
+        _, e = follow(call("/api/edit", {"chat": two, "values": {"tube_length": 5.0}, "version": 1, "from": "nucle"}, ada)); assert (e[0]["version"], e[0]["from"]) == (3, 1)
+        kept = call(f"/api/save?id={two}")[1]; again, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, ada)); assert [x["kind"] for x in e] == ["versions", "design"]
+        assert [(v["version"], v["from"]) for v in e[0]["list"]] == [(1, 0), (2, 1), (3, 1)] and e[1]["version"] == 3 and e[1]["solution"], e[0]
+        length = lambda d: next(i["value"] for i in d["inputs"] if i["key"] == "tube_length")
+        _, e = follow(call("/api/edit", {"chat": again, "values": {}, "version": 2, "again": True, "from": "nucle"}, ada)); assert e[0]["version"] == 2 and length(e[0]) == 3 and e[0]["effect"] is None
+        _, e = follow(call("/api/edit", {"chat": again, "values": {}, "version": 1, "again": True, "from": "nucle"}, ada)); assert e[0]["version"] == 1 and length(e[0]) not in (3, 5)
+        old = json.loads(kept["body"]); size = len(kept["body"]); assert size < 120_000, size
         # The daily limits: problems first, then all messages
         follow(ask("explain again", ada)); no = ask("explain once more", ada); assert no[0] == 429 and "3 new problems" in no[1]["error"], no
         for _ in range(3): follow(ask("explain more", ada, chat=one))

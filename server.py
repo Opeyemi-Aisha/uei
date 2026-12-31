@@ -716,8 +716,8 @@ def hollow_checks(code):
     return found
 
 
-def make_design(chat, title, change, code, values, who):
-    """Run a design script. It only becomes the design if it runs and has something to show."""
+def make_design(chat, title, change, code, values, who, again=False):
+    """Run a design script. It only becomes the design if it runs and has something to show. again: only to see an old version once more, which stays the same version."""
     opened = editing.open_values(code) if chat.get("nucle") else code
     done = compute(chat, opened, values)
     if opened != code:  # A script without values to change gets them from its own numbers.
@@ -734,13 +734,25 @@ def make_design(chat, title, change, code, values, who):
         except Exception as error:  # The drawing can still be shown and changed in other ways.
             print(f"The sizes on a drawing could not be joined to their values: {error!r}", file=sys.stderr)
         old, facts = current(chat), editing.keep(done)
-        effect = editing.effect(old.get("facts"), facts) if old and change != "Opened again" else None
-        del chat["designs"][chat["at_design"] + 1:]
-        if change == "Opened again":
-            chat["designs"].clear()
-        chat["designs"].append({"title": title, "change": change, "code": code, "values": used, "summary": done["summary"], "facts": facts, "inputs": done["inputs"]})
-        chat["at_design"] = len(chat["designs"]) - 1
-        chat["events"].append({"kind": "design", "title": title, "change": change, "by": who, "version": len(chat["designs"]), "effect": effect, "code": code, **{k: done[k] for k in ("show", "files", "used", "inputs")}})
+        effect = editing.effect(old.get("facts"), facts) if old and change != "Opened again" and not again else None
+        new, more = {"title": title, "change": change, "code": code, "values": used, "summary": done["summary"], "facts": facts, "inputs": done["inputs"]}, {}
+        if not chat.get("nucle"):
+            del chat["designs"][chat["at_design"] + 1:]
+            if change == "Opened again":
+                chat["designs"].clear()
+            chat["designs"].append(new)
+            chat["at_design"] = len(chat["designs"]) - 1
+        elif again:
+            old.update(code=code, summary=new["summary"], facts=facts, inputs=new["inputs"])
+            title, change, who = old["title"], old["change"], old["by"]
+        else:  # In Nucle no version is ever thrown away. A new one says which one it was made from.
+            if who == "you" and effect and effect["changed"]:
+                new["change"] = change = ", ".join(f"{c['name']} {editing.short(c['from'])} to {editing.short(c['to'])} {c['unit']}".strip() for c in effect["changed"][:3]) + (" and more" if len(effect["changed"]) > 3 else "")
+            chat["designs"].append({**new, "by": who, "when": round(time.time() * 1000), "from": chat["at_design"] + 1 if old else 0, "solution": (old or {}).get("solution", ""), "verified": (old or {}).get("verified", "")})
+            chat["at_design"] = len(chat["designs"]) - 1
+        if chat.get("nucle"):
+            more = {k: current(chat)[k] for k in ("from", "when", "solution", "verified")}
+        chat["events"].append({"kind": "design", "title": title, "change": change, "by": who, "version": chat["at_design"] + 1, "effect": effect, "code": code, **more, **{k: done[k] for k in ("show", "files", "used", "inputs")}})
     return done
 
 
@@ -934,7 +946,7 @@ def solve(chat, words, spot=""):
         turn = {"ask": words, "runs": [], "answer": ""}
         chat["turns"].append(turn)
         chat["unfinished"], fresh, sent_back = "", not current(chat), 0
-        chat["fresh"], chat["met"], checks, doubt = fresh, set(), 0, ""
+        chat["fresh"], chat["met"], checks, doubt, proof = fresh, set(), 0, "", ""
         chat.update(waited=0, simple=False, checking=False, drawn=None)
         for _ in range(40 if chat.get("nucle") else 16):
             chat["live"] = ""
@@ -979,8 +991,11 @@ def solve(chat, words, spot=""):
                     if agreed is False:
                         doubt = f"The second check still does not agree with this solution, so do not rely on it yet. {why[:900]}"
                     elif agreed:
-                        say(kind="verified", text=why[:600])
+                        proof = why[:600]
+                        say(kind="verified", text=proof)
                 turn["answer"] = reply
+                if full and current(chat):  # Each version keeps the solution that belongs to it.
+                    current(chat).update(solution=full, verified=proof)
                 say(kind="answer", text=short or "The full solution is in Working.", **({"solution": full} if full else {}))
                 if doubt:
                     say(kind="note", text=doubt, bad=True)
@@ -1023,12 +1038,12 @@ def why_not(done):
     return re.sub(r" \(line \d+: .*\)$", "", reason)[:600]
 
 
-def change(chat, values, title=None):
+def change(chat, values, title=None, again=False):
     """The person changed a value, so work the design out again. No AI is involved."""
     d = current(chat)
     try:
         names = ", ".join(values) if values else ""
-        done = make_design(chat, d["title"], title or f"Changed {names.replace('_', ' ')}"[:200], d["code"], {**d["values"], **values}, "you")
+        done = make_design(chat, d["title"], title or f"Changed {names.replace('_', ' ')}"[:200], d["code"], {**d["values"], **values}, "you", again)
         if not done["ok"]:
             chat["events"].append({"kind": "refused", "text": f"That change does not work: {why_not(done)}"})
     except Stopped:
@@ -1042,9 +1057,33 @@ def change(chat, values, title=None):
 
 # ---------- Saved designs ----------
 
+def versions(chat):
+    """What is needed to list the versions."""
+    return [{"version": n, **{k: d[k] for k in ("title", "change", "by", "when", "from")}} for n, d in enumerate(chat["designs"], 1)]
+
+
+def all_versions(chat):
+    """Every version in a small form. Most differ only in their values, so each script and each solution is kept once."""
+    texts, out, now = [], [], current(chat)
+
+    def once(text):
+        if text not in texts:
+            texts.append(text)
+        return texts.index(text)
+    for d in chat["designs"]:
+        out.append({**{k: d[k] for k in ("title", "change", "by", "when", "from", "values")}, "code": once(d["code"]), "solution": once(d["solution"]), "verified": d["verified"]})
+    # A project must fit in one document of the database. The oldest scripts go first, and those versions can then no longer be opened.
+    for d in out:
+        if sum(map(len, texts)) < 600_000:
+            break
+        if texts[d["code"]] not in (now["code"], ""):
+            texts[d["code"]] = ""
+    return {"designs": out, "texts": texts, "at": chat["at_design"]}
+
+
 def pack(chat):
     """A saved project that the visitor keeps. The signature shows that UEI wrote the scripts in it."""
-    body = json.dumps({"turns": [{"ask": t["ask"], "answer": t["answer"], "runs": [{"title": r["title"], "summary": r["summary"][:1500]} for r in t["runs"][-2:]]} for t in chat["turns"][-12:]], "design": current(chat), "disciplines": chat.get("disciplines", [])}, ensure_ascii=False)
+    body = json.dumps({**({"all": all_versions(chat)} if chat.get("nucle") and chat["designs"] else {}), "turns": [{"ask": t["ask"], "answer": t["answer"], "runs": [{"title": r["title"], "summary": r["summary"][:1500]} for r in t["runs"][-2:]]} for t in chat["turns"][-12:]], "design": current(chat), "disciplines": chat.get("disciplines", [])}, ensure_ascii=False)
     return {"uei": 1, "body": body, "seal": hmac.new(SECRET, body.encode(), hashlib.sha256).hexdigest()}
 
 
@@ -1148,7 +1187,11 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(values, dict) or len(values) > 60 or not all(isinstance(v, (int, float, str)) and not isinstance(v, bool) and len(str(v)) < 200 for v in values.values()):
                 raise Refused(400, "The change was not understood.")
             if isinstance(version, int) and 1 <= version <= len(chat["designs"]):
+                if not chat["designs"][version - 1]["code"]:
+                    raise Refused(410, "This version is too old to be opened again.")
                 chat["at_design"] = version - 1
+            if given.get("again") and chat.get("nucle"):  # Only to look at an old version, which has to be drawn again.
+                return change, ({}, None, True)
             return change, (values,)
         self.begin(given, edited, EDITS, work)
 
@@ -1170,6 +1213,20 @@ class Handler(BaseHTTPRequestHandler):
         def work(chat):
             chat["turns"], chat["disciplines"] = kept["turns"], kept["disciplines"]
             chat["designs"] = [kept["design"]] if kept["design"] else []
+            if chat.get("nucle") and chat["designs"]:
+                kept_all, plain = kept.get("all"), {"by": "Nucle", "when": 0, "from": 0, "solution": "", "verified": ""}
+                if kept_all:
+                    texts = kept_all["texts"]
+                    chat["designs"] = [{**d, "code": texts[d["code"]], "solution": texts[d["solution"]], "summary": "", "facts": None, "inputs": []} for d in kept_all["designs"]]
+                    chat["at_design"] = kept_all["at"]
+                    current(chat).update({k: kept["design"][k] for k in ("summary", "facts", "inputs") if k in kept["design"]})
+                else:  # Saved before versions were kept.
+                    chat["designs"], chat["at_design"] = [{**plain, **kept["design"]}], 0
+
+                def show_again(chat):
+                    chat["events"].append({"kind": "versions", "list": versions(chat)})
+                    change(chat, {}, None, True)
+                return show_again, ()
             if not chat["designs"]:
                 return (lambda c: c.update(busy=False)), ()
             chat["at_design"] = 0
