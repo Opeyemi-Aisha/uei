@@ -47,6 +47,7 @@ EDITS = int(os.environ.get("UEI_EDIT_LIMIT") or 300)  # design changes per visit
 DAILY = int(os.environ.get("UEI_DAILY_LIMIT") or 400)  # messages in total per day
 RUN_SECONDS = int(os.environ.get("UEI_RUN_SECONDS") or 180)
 FIREBASE = os.environ.get("UEI_FIREBASE", "nucle-6dd21")  # Nucle's own sign in. People who come from Nucle must be signed in there.
+THINKS = int(os.environ.get("UEI_NUCLE_THINKS") or 480)  # how long, in seconds, a good AI model may think about a hard problem in silence
 PATIENCE = int(os.environ.get("UEI_NUCLE_PATIENCE") or 300)  # how long, in seconds, one message may wait in all for a better AI model
 PROBLEMS, MESSAGES = int(os.environ.get("UEI_NUCLE_PROBLEMS") or 10), int(os.environ.get("UEI_NUCLE_MESSAGES") or 60)  # new problems, and all messages, for each of them in a day
 SLOTS = int(os.environ.get("UEI_AT_ONCE") or 1)  # simulations running at the same moment
@@ -527,6 +528,43 @@ def next_day():
     return now - now % 86400 + 8 * 3600 + (86400 if now % 86400 >= 8 * 3600 else 0) + 60
 
 
+# ---------- Names ----------
+# Inside the engine the toolkit is called uei. Nucle's AI knows it as nucle, and the person sees neither, only plain words.
+
+TOOLKIT = {"Plant": "the plant simulator", "Part": "the 3D strength model", "Frame": "the frame model", "lightest": "the search for the lightest design", "shell_and_tube": "the heat exchanger model", "sheet": "the drawing", "flowsheet": "the flow diagram", "epanet": "the water network model", "input": "a value you can change", "mesh": "the 3D view", "plot": "the chart", "heatmap": "the coloured map", "result": "the results", "check": "the checks"}
+
+
+def every_text(thing, change, leave=()):
+    """The same thing with every text in it changed. Long lists of numbers are left as they are."""
+    if isinstance(thing, str):
+        return change(thing)
+    if isinstance(thing, dict):
+        return {k: v if k in leave else every_text(v, change, leave) for k, v in thing.items()}
+    if isinstance(thing, (list, tuple)):
+        return thing if thing and isinstance(thing[0], (int, float)) else [every_text(v, change, leave) for v in thing]
+    return thing
+
+
+def for_people(text):
+    """No names from inside the engine."""
+    text = re.sub(r"`?(?<![\w.@/])(?:uei|nucle)\.(?!workers\b)([A-Za-z_]\w*)(?:\(\))?`?", lambda m: TOOLKIT.get(m[1], "Nucle's " + m[1].replace("_", " ")), text)
+    return re.sub(r"\bUEI\b|\buei\b", "Nucle", text)
+
+
+to_ai = lambda thing: every_text(thing, lambda t: re.sub(r"\buei\b", "nucle", t), ("extra_content",))
+
+
+def from_ai(call):
+    """A script comes back with the name that the engine uses."""
+    if call["name"] not in ("run", "design"):
+        return call
+    try:
+        given = every_text(json.loads(call["arguments"]), lambda t: re.sub(r"\bnucle\b", "uei", t), ("title", "change"))
+        return {**call, "arguments": json.dumps(given, ensure_ascii=False)}
+    except ValueError:
+        return call
+
+
 def stream(body, headers, stopped, patience=200):
     """The lines of the reply, as they come. Gives up at once when the person stops, or when nothing comes for a long time."""
     box = queue.Queue()
@@ -567,10 +605,11 @@ def ask_model(chat, messages, tools):
     while True:
         model = pick_model(chat)
         chat["status"] = usual
-        body = json.dumps({"model": model, "messages": for_model(messages, model), "tools": tools, "stream": True, **({"reasoning_effort": chat.get("thinking") or THINKING} if THINKING else {})}).encode()
+        mine = to_ai if chat.get("nucle") else lambda thing: thing
+        body = json.dumps({"model": model, "messages": mine(for_model(messages, model)), "tools": mine(tools), "stream": True, **({"reasoning_effort": chat.get("thinking") or THINKING} if THINKING else {})}).encode()
         text, parts, began = "", {}, time.time()
         try:
-            for raw in stream(body, headers, lambda: chat["stop"]):
+            for raw in stream(body, headers, lambda: chat["stop"], THINKS if chat.get("nucle") else 200):
                 line = raw.decode("utf-8", "replace").strip()
                 if not line.startswith("data:") or line == "data: [DONE]":
                     continue
@@ -593,7 +632,8 @@ def ask_model(chat, messages, tools):
                     if c.get("extra_content"):  # Google's models need this back unchanged.
                         part["extra"] = {"extra_content": c["extra_content"]}
             note(model, "answered", began)
-            return chat["live"], [{**p, "id": p["id"] or secrets.token_hex(6), "by": model} for p in parts.values()]
+            calls = [{**p, "id": p["id"] or secrets.token_hex(6), "by": model} for p in parts.values()]
+            return chat["live"], [from_ai(c) for c in calls] if chat.get("nucle") else calls
         except urllib.error.HTTPError as error:
             said = error.read(1500).decode("utf-8", "replace")
             note(model, f"said {error.code}", began, said[:700])
@@ -1151,7 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
                     busy, start = chat["busy"], int(asked_for.get("from") or 0) if (asked_for.get("from") or "0").isdigit() else 0
                     now = {"events": chat["events"][start:], "live": chat["live"], "status": chat["status"], "busy": busy}
                     if chat.get("nucle"):  # The engine's own name is not shown there.
-                        now = json.loads(re.sub(r"\bUEI\b", "Nucle", json.dumps(now, ensure_ascii=False)))
+                        now = every_text(now, for_people, ("code", "data"))
                     self.reply(200, now)
             elif self.command == "POST" and path in ("/api/chat", "/api/edit", "/api/back", "/api/open"):
                 {"/api/chat": self.start, "/api/edit": self.edit, "/api/back": self.back, "/api/open": self.reopen}[path]()
@@ -1170,7 +1210,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise Refused(404, "Not found")
                 self.reply(200, file.read_bytes(), KINDS[file.suffix])
         except Refused as refused:
-            self.reply(refused.status, {"error": str(refused)})
+            self.reply(refused.status, {"error": for_people(str(refused)) if self.headers.get("Authorization") else str(refused)})
         except (BrokenPipeError, ConnectionResetError):
             pass
 

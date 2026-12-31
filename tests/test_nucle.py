@@ -64,8 +64,8 @@ class Stand(Quiet):
         elif "elsewhere" in words and not done: tool("Weather_tool__get_weather", city="Lagos")
         elif "picture" in m[1]["content"]: talk(FULL) if done else tool("run", title="Vessel", code=PICTURE)
         elif "unsure" in words: tool("ask", message="Two things decide the size.", questions=[{"question": "How much must it carry?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
-        elif "design" in words and not done: tool("plan", disciplines=["Process", "Mechanical"], steps=["Understand the problem", "Choose the method", "Size it", "Check it"], find="The size that does the job, and proof that it works.")
-        elif "design" in words and len(done) == 1: tool("design", title="Heat exchanger", change="First version", code=PART if "part" in words else scripts.COOLER)
+        elif "design" in words and not done: tool("plan", disciplines=["Process", "Mechanical"], steps=["Understand the problem", "Configure the design in uei.Plant with nucle.shell_and_tube and\nuei parts", "Size it", "Check it"], find="The size that does the job, and proof that it works.")
+        elif "design" in words and len(done) == 1: tool("design", title="Heat exchanger", change="First version", code=(PART if "part" in words else scripts.COOLER).replace("uei.", "nucle."))
         elif "study" in words and not done: tool("run", title="Compare", code='uei.plot("Two curves", [0,1,2,3], {"A": [0,1,4,9], "B": [0,2,4,6]}, "time, s", "distance, m"); uei.result("Largest", 9.0, "m")')
         else: talk(DESIGNED if "design" in words and "part" not in words else FULL)
 
@@ -118,10 +118,11 @@ if __name__ == "__main__":
         assert [x["kind"] for x in e] == ["draft", "run", "done", "verified", "answer"] and e[1]["checking"] and e[3]["text"] == "I solved it with an energy balance.", e
         assert e[-1]["text"] == "The answer in short." and e[-1]["solution"].startswith("## The idea") and "\\ce{A + 2B -> C}" in e[-1]["solution"], e
         first = next(q for q in seen if q["messages"][0]["content"].startswith("You are the checking")); assert "Heat of 4 kW" not in json.dumps(first), "the checker saw the solution before solving"
-        system = seen[0]["messages"][0]["content"]; assert system.startswith("You are Nucle") and "uei.Plant" in system and "Example" not in system and "<<" not in system and True
+        system = seen[0]["messages"][0]["content"]; assert system.startswith("You are Nucle") and "nucle.Plant" in system and "Example" not in system and "<<" not in system and True
         # A design, with live values in the text, and the name on the drawing
         two, e = follow(ask("design it", ada)); kinds = [x["kind"] for x in e]; d = next(x for x in e if x["kind"] == "design")
         assert kinds == ["plan", "run", "design", "done", "draft", "verified", "answer"] and e[0]["find"].startswith("The size") and "[[Heat duty]]" in e[-1]["solution"], kinds
+        assert e[0]["steps"][1] == "Configure the design in the plant simulator with the heat exchanger model and\nNucle parts", e[0]["steps"]
         words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"by Nucle" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
         named = {s["name"] for s in d["show"] if s["kind"] in ("result", "step")} | {i["name"] for i in d["inputs"]}; assert {"Heat duty", "Shell diameter", "Tube length"} <= named, sorted(named)
         # Something that was only drawn becomes a design whose sizes can be changed on the drawing
@@ -132,6 +133,8 @@ if __name__ == "__main__":
         # A mistake is found, corrected, and only then handed over. One that stays is said out loud.
         _, e = follow(ask("a tricky one", ben)); assert [x["kind"] for x in e if not x.get("checking")] == ["draft", "draft", "verified", "answer"] and "mistake" not in e[-1]["solution"], [x["kind"] for x in e]
         _, e = follow(ask("a hopeless one", ben)); assert e[-1]["kind"] == "note" and e[-1]["bad"] and "does not agree" in e[-1]["text"], e[-1]
+        # The old name never shows, and the AI does not meet it either
+        assert "nucle.Plant" in system and "uei" not in system, "the AI still knows the old name"
         # Nobody can use another person's chat, and the PoC's page cannot either
         assert ask("mine", ben, chat=two)[0] == 404 and call("/api/chat", {"text": "x", "chat": two})[0] == 404 and call("/api/edit", {"chat": two, "values": {"tube_length": 3}})[0] == 404
         _, e = follow(call("/api/edit", {"chat": two, "values": {"tube_length": 3.0}, "from": "nucle"}, ada)); assert e[0]["version"] == 2
