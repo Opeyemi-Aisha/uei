@@ -1,4 +1,5 @@
 """Changing a design by hand: from the drawing, from the list of values, or with a simple sentence in the chat. No AI is involved here."""
+import ast
 import re
 
 LENGTH = {"mm": 1.0, "cm": 10.0, "m": 1000.0, "km": 1e6, "in": 25.4, "inch": 25.4, "inches": 25.4, "ft": 304.8, "um": .001, "µm": .001, "millimetres": 1.0, "millimeters": 1.0, "metres": 1000.0, "meters": 1000.0, "metre": 1000.0, "meter": 1000.0}
@@ -35,7 +36,7 @@ def read_size(text):
     return float(number) * LENGTH[unit], .5001 * 10 ** -digits * LENGTH[unit], float(number), unit
 
 
-def link(show, inputs):
+def link(show, inputs, everything=False):
     """Join each size on the drawings to the value behind it, so that the person can change it there.
     A size that the script did not join itself is joined when exactly one value of the design has that size."""
     results = {str(i["name"]).lower(): i for i in show if i["kind"] == "result"}
@@ -52,6 +53,10 @@ def link(show, inputs):
         for item in sheet["items"]:
             if item.get("i") and item["i"] not in keys:
                 del item["i"]
+            if everything and item["t"] == "text" and not item.get("i") and not item.get("x0"):  # A label that shows a value, such as "200 bar", belongs to it too.
+                shown = [i["key"] for i in inputs if isinstance(i["value"], (int, float)) and i["unit"] and re.search(rf"(?<![\d.]){re.escape(short(i['value']))}\s*{re.escape(i['unit'])}(?![\w/])", item["s"])]
+                if len(shown) == 1:
+                    item["i"] = shown[0]
             size = read_size(item["s"]) if item["t"] == "text" and ("u" in item or item.get("part") == "hole size") else None
             if not size:
                 continue
@@ -63,6 +68,50 @@ def link(show, inputs):
                 elif 1 < len(fits) <= 4:
                     item["o"] = fits
     return show
+
+
+# ---------- Scripts that forgot to give the person anything to change ----------
+
+UNITS = {"mm": "mm", "cm": "cm", "m": "m", "bar": "bar", "mpa": "MPa", "gpa": "GPa", "kpa": "kPa", "pa": "Pa", "kn": "kN", "n": "N", "kw": "kW", "mw": "MW", "w": "W", "kg": "kg", "c": "°C", "degc": "°C", "k": "K", "deg": "°", "v": "V", "a": "A", "hz": "Hz", "s": "s", "min": "min", "h": "h", "l": "L", "rpm": "rpm"}
+
+
+def open_values(code):
+    """Turn the plain numbers at the top of a script into values that the person can change. A script that has such values already is left alone."""
+    if re.search(r"\buei\.input\(", code):
+        return code
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return code
+    lines, found = code.split("\n"), []
+    counted = [t.id for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AugAssign, ast.For)) for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) for t in ast.walk(t) if isinstance(t, ast.Name)]
+    for n in tree.body:
+        if not (isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant) and type(n.value.value) in (int, float) and n.lineno == n.end_lineno):
+            continue
+        name, value = n.targets[0].id, n.value.value
+        if counted.count(name) > 1 or value == 0 or re.fullmatch(r"(n|N|num|i|j|k)(_.*|[a-z]?)|tol\w*|eps\w*|pi|g|R", name):
+            continue
+        note = lines[n.lineno - 1][len(lines[n.lineno - 1].encode()[:n.end_col_offset].decode()):].partition("#")[2].strip()
+        words, unit, m = name.split("_"), "", None
+        if len(words) > 1 and words[-1].lower() in UNITS:
+            unit = UNITS[words.pop().lower()]
+        elif m := re.search(r"(?:^|[\s\[(,])(mm|cm|m|bar|MPa|GPa|kPa|Pa|kN|N|kW/m2|kW|MW|W/m2|W|kg|°C|C|K|deg|V|A|Hz|s|rpm|m/s|kg/s)(?=$|[\s\]),.;])", note):
+            unit = {"C": "°C", "deg": "°", "kW/m2": "kW/m²", "W/m2": "W/m²"}.get(m[1], m[1])
+        label = re.split(r"[\[(,;.]", note)[0].strip() if len(note) > 3 else ""
+        if unit:
+            written = rf"(?:{re.escape(unit)}|{re.escape(m[1]) if m else re.escape(unit)})"
+            label = re.sub(rf"^{written}\s+|(?:\s+in)?\s+{written}$", "", label)
+        label = (label if 2 < len(label) <= 40 else " ".join(words)) or name
+        found.append((n, label[0].upper() + label[1:], unit, value))
+    used = set()
+    for n, label, unit, value in reversed(found[:20]):
+        key = re.sub(r"\W+", "_", label.lower()).strip("_")
+        if not key or key in used:
+            continue
+        used.add(key)
+        row = lines[n.lineno - 1].encode()
+        lines[n.lineno - 1] = (row[:n.value.col_offset] + f"uei.input({label!r}, {value!r}, {unit!r})".encode() + row[n.value.end_col_offset:]).decode()
+    return "\n".join(lines)
 
 
 # ---------- What a change did ----------

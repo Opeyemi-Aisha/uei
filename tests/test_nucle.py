@@ -62,6 +62,7 @@ class Stand(Quiet):
         elif "tricky" in m[1]["content"]: talk(FULL if "does not agree" in m[-1]["content"] else FULL.replace("Heat of", "A 5 mistake here. Heat of"))
         elif "hopeless" in m[1]["content"]: talk(FULL.replace("Heat of", "A 5 mistake here. Heat of"))
         elif "elsewhere" in words and not done: tool("Weather_tool__get_weather", city="Lagos")
+        elif "picture" in m[1]["content"]: talk(FULL) if done else tool("run", title="Vessel", code=PICTURE)
         elif "unsure" in words: tool("ask", message="Two things decide the size.", questions=[{"question": "How much must it carry?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
         elif "design" in words and not done: tool("plan", disciplines=["Process", "Mechanical"], steps=["Understand the problem", "Choose the method", "Size it", "Check it"], find="The size that does the job, and proof that it works.")
         elif "design" in words and len(done) == 1: tool("design", title="Heat exchanger", change="First version", code=PART if "part" in words else scripts.COOLER)
@@ -70,6 +71,21 @@ class Stand(Quiet):
 
 
 PART = scripts.BRACKET
+# What a careless AI does: a study with a drawing, and no value that can be changed.
+PICTURE = '''
+r_i = 0.5       # inner radius, m
+wall_mm = 67.0
+P_bar = 200.0   # inside pressure, bar
+L = 4.0         # length, m
+t = wall_mm / 1000
+s = uei.sheet("Pressure vessel")
+v = s.view("Section", (0, -1, 4, 1), box=(40, 80, 380, 260))
+v.rect(0, r_i, L, t, layer="steel", part="wall"); v.rect(0, -r_i - t, L, t, layer="steel", part="wall")
+v.dim((0, -r_i - t), (L, -r_i - t), -14, f"{L*1000:.0f}"); v.dim((L, r_i), (L, r_i + t), -10, f"{t*1000:.0f}")
+v.text(2, 0, f"{P_bar:g} bar inside", anchor="middle")
+s.done()
+uei.result("Hoop stress", P_bar * 1e5 * r_i / t / 1e6, "MPa")
+'''
 if __name__ == "__main__":
     N = key("good"); key("bad")
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9932), Stand).serve_forever, daemon=True).start()
@@ -108,6 +124,11 @@ if __name__ == "__main__":
         assert kinds == ["plan", "run", "design", "done", "draft", "verified", "answer"] and e[0]["find"].startswith("The size") and "[[Heat duty]]" in e[-1]["solution"], kinds
         words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"by Nucle" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
         named = {s["name"] for s in d["show"] if s["kind"] in ("result", "step")} | {i["name"] for i in d["inputs"]}; assert {"Heat duty", "Shell diameter", "Tube length"} <= named, sorted(named)
+        # Something that was only drawn becomes a design whose sizes can be changed on the drawing
+        three, e = follow(ask("just a picture", token("dee"))); d = next(x for x in e if x["kind"] == "design"); keys = {i["key"]: i for i in d["inputs"]}
+        assert {i["name"] for i in d["inputs"]} == {"Inner radius", "Wall", "Inside pressure", "Length"} and keys["wall"]["unit"] == "mm", d["inputs"]
+        on = {t["s"]: t.get("i") for s in d["show"] if s["kind"] == "sheet" for t in s["items"] if t["t"] == "text"}; assert on["4000"] == "length" and on["67"] == "wall" and on["200 bar inside"] == "inside_pressure", on
+        _, e = follow(call("/api/edit", {"chat": three, "values": {"wall": 80}, "from": "nucle"}, token("dee"))); assert e[0]["effect"]["changed"][0]["to"] == 80 and any(t.get("s") == "80" for s in e[0]["show"] if s["kind"] == "sheet" for t in s["items"])
         # A mistake is found, corrected, and only then handed over. One that stays is said out loud.
         _, e = follow(ask("a tricky one", ben)); assert [x["kind"] for x in e if not x.get("checking")] == ["draft", "draft", "verified", "answer"] and "mistake" not in e[-1]["solution"], [x["kind"] for x in e]
         _, e = follow(ask("a hopeless one", ben)); assert e[-1]["kind"] == "note" and e[-1]["bad"] and "does not agree" in e[-1]["text"], e[-1]

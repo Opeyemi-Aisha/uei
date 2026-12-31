@@ -47,6 +47,7 @@ EDITS = int(os.environ.get("UEI_EDIT_LIMIT") or 300)  # design changes per visit
 DAILY = int(os.environ.get("UEI_DAILY_LIMIT") or 400)  # messages in total per day
 RUN_SECONDS = int(os.environ.get("UEI_RUN_SECONDS") or 180)
 FIREBASE = os.environ.get("UEI_FIREBASE", "nucle-6dd21")  # Nucle's own sign in. People who come from Nucle must be signed in there.
+PATIENCE = int(os.environ.get("UEI_NUCLE_PATIENCE") or 300)  # how long, in seconds, one message may wait in all for a better AI model
 PROBLEMS, MESSAGES = int(os.environ.get("UEI_NUCLE_PROBLEMS") or 10), int(os.environ.get("UEI_NUCLE_MESSAGES") or 60)  # new problems, and all messages, for each of them in a day
 SLOTS = int(os.environ.get("UEI_AT_ONCE") or 1)  # simulations running at the same moment
 
@@ -468,6 +469,21 @@ def note(model, outcome, began, detail=""):
 
 def pick_model(chat):
     """The best model that is not resting. Waits for one if it will be free again soon."""
+    if chat.get("nucle") and len(MODELS) > 1:  # Hard problems need a good model, so Nucle waits a few minutes for one before it lets the simplest do the work.
+        while True:
+            now = time.time()
+            for m in MODELS[:-1]:
+                if resting.get(m, (0, ""))[0] <= now:
+                    return m
+            back = [resting[m][0] - now for m in MODELS[:-1] if resting[m][1] != "day" and resting[m][0] - now < 100]
+            if not back or chat.get("waited", 0) + min(back) > PATIENCE:
+                chat["simple"] = True
+                break
+            chat["status"], chat["waited"] = "Waiting for a better AI model, because they are busy", chat.get("waited", 0) + min(back)
+            while time.time() < now + min(back) + .1:
+                if chat["stop"]:
+                    raise Stopped
+                time.sleep(.25)
     while True:
         now = time.time()
         for m in MODELS:
@@ -595,7 +611,7 @@ def ask_model(chat, messages, tools):
                     resting[model] = (next_day(), "missing")
                 else:
                     resting[model] = (time.time() + 30, "refused")
-            if error.code not in (400, 404, 429, 500, 502, 503, 529) or (error.code in (400, 404) and len(MODELS) == 1) or refusals > 3 * len(MODELS):
+            if error.code not in (400, 404, 429, 500, 502, 503, 529) or (error.code in (400, 404) and len(MODELS) == 1) or refusals > (60 if chat.get("nucle") else 3 * len(MODELS)):
                 raise Trouble({400: "The AI model did not accept the request. Please start a new problem.", 401: "The AI key was not accepted.", 403: "The AI key was not accepted.", 404: f"The AI model {model} was not found.", 429: "The AI has reached its free limit. Please try again later."}.get(error.code, "The AI is very busy now. Please try again in a few minutes.")) from None
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
             note(model, "failed", began, repr(error))
@@ -662,13 +678,19 @@ def hollow_checks(code):
 
 def make_design(chat, title, change, code, values, who):
     """Run a design script. It only becomes the design if it runs and has something to show."""
-    done = compute(chat, code, values)
+    opened = editing.open_values(code) if chat.get("nucle") else code
+    done = compute(chat, opened, values)
+    if opened != code:  # A script without values to change gets them from its own numbers.
+        if done["ok"]:
+            code = opened
+        else:
+            done = compute(chat, code, values)
     if done["ok"] and not any(i["kind"] in ("sheet", "sketch", "mesh", "result") for i in done["show"]):
         done.update(ok=False, summary="The run failed: this script shows no result and no drawing, so it is not a design. Use run for trials, and call design with the complete script.\n" + done["summary"])
     if done["ok"]:
         used = {i["key"]: i["value"] for i in done["inputs"] if str(i["value"]) != str(i["first"])}
         try:
-            editing.link(done["show"], done["inputs"])
+            editing.link(done["show"], done["inputs"], bool(chat.get("nucle")))
         except Exception as error:  # The drawing can still be shown and changed in other ways.
             print(f"The sizes on a drawing could not be joined to their values: {error!r}", file=sys.stderr)
         old, facts = current(chat), editing.keep(done)
@@ -705,6 +727,10 @@ def carry_out(chat, name, given, tools, say):
         say(kind="run", title=title, code=code)
         chat["status"] = "Running the simulation"
         done = compute(chat, code)
+        if chat.get("nucle") and done["ok"] and not chat.get("checking") and any(i["kind"] in ("sheet", "sketch", "mesh") for i in done["show"]):
+            chat["drawn"] = {"title": title, "code": code}
+            if not current(chat):
+                done["summary"] += "\nThis drew something, but the person cannot change what run draws. Call design with the complete script, with its sizes and requirements as uei.input."
     elif name == "design":
         now, code = current(chat), given.get("code")
         values = {**(now["values"] if now else {}), **(given.get("values") or {})}
@@ -740,6 +766,18 @@ def carry_out(chat, name, given, tools, say):
             if hollow := hollow_checks(code or ""):
                 done["summary"] += f"\nNot finished: the check {', '.join(hollow)[:300]} only looks at a value that was typed in, not at a result, so it proves nothing. Compare a computed result with the requirement and call design again now."
                 chat["unfinished"] += f" The check {', '.join(hollow)[:300]} proves nothing, because it compares an input instead of a computed result."
+        if done["ok"] and chat.get("nucle"):
+            sizes = [t for s in done["show"] if s["kind"] == "sheet" for t in s["items"] if t["t"] == "text" and (t.get("i") or t.get("n") is not None)]
+            joined_ = {t["i"] for t in sizes if t.get("i")}
+            if not any(i["kind"] == "sheet" for i in done["show"]):
+                lack = "there is no drawing that the person can change. Draw it with uei.sheet and v.dim"
+            elif not re.search(r"uei\.(Plant|shell_and_tube|Frame|Part|lightest|flowsheet|epanet)\(", code or "") and len(joined_) < min(3, len(done["inputs"])):
+                lack = f"only {len(joined_)} of the {len(sizes)} sizes on the drawing belong to a value that the person can change. Make the main sizes uei.input values and draw them with v.dim(..., input=key)"
+            else:
+                lack = ""
+            if lack:
+                done["summary"] += f"\nThe design is not finished: {lack}, and call design again now."
+                chat["unfinished"] += f" The drawing cannot be changed properly: {lack}."
         kinds, script = {i["kind"] for i in done["show"]}, code or ""
         if done["ok"] and "flowsheet(" in script and "Plant(" not in script and "epanet(" not in script:
             done["summary"] += "\nThe design is not finished: a process plant needs its full simulation, material and energy balances, equipment list and P&IDs. Rebuild it with uei.Plant, p.report(), p.drawing() and p.show(), and call design again now."
@@ -815,7 +853,7 @@ def second_opinion(chat, reply):
     work = "The other engineer's solution:\n\n" + filled(chat, "\n\n".join(written(reply)))[:60_000] + (f'\n\nWhat their design gave:\n{d["summary"][:9000]}\n\nTheir script, only so that you can find a mistake in it:\n{d["code"][:30_000]}' if d else "")
     verdict = "\n\nCompare it with your own work, part by part. Begin your reply with one word: AGREE, if every answer is right and nothing that was asked is missing, or DISAGREE. After AGREE, say in one plain sentence what you checked and how. After DISAGREE, list each mistake: what is wrong, why, and what your calculation gives. Report only real mistakes that you have confirmed with a calculation."
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": f"The problem:\n{told}\n\n" + (work + verdict if d else "Solve it on your own, with the run tool. Then state your answers with their units. You will see the other engineer's solution after that.")}]
-    seen = bool(d)
+    seen, chat["checking"] = bool(d), True
     for _ in range(12):
         chat["live"], chat["status"] = "", "Checking the solution another way"
         answer, calls = ask_model(chat, messages, tools)
@@ -857,6 +895,7 @@ def solve(chat, words, spot=""):
         chat["turns"].append(turn)
         chat["unfinished"], fresh, sent_back = "", not current(chat), 0
         chat["fresh"], chat["met"], checks, doubt = fresh, set(), 0, ""
+        chat.update(waited=0, simple=False, checking=False, drawn=None)
         for _ in range(40 if chat.get("nucle") else 16):
             chat["live"] = ""
             reply, calls = ask_model(chat, messages, tools)
@@ -873,6 +912,13 @@ def solve(chat, words, spot=""):
                     chat["status"] = "Improving the design"
                     messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": f"[Not finished yet, and the person has not seen that answer. {chat['unfinished']} Find the cause in the script, correct it and call design again. Do not explain the failure away. Only if you can show with numbers that it is impossible, answer again and say so plainly.]"}]
                     continue
+                if chat.get("nucle") and not current(chat) and (drawn := chat.get("drawn")):
+                    if sent_back < 2:
+                        sent_back += 1
+                        chat["status"] = "Making the drawing editable"
+                        messages += [{"role": "assistant", "content": reply}, {"role": "user", "content": "[Not finished yet, and the person has not seen that answer. You drew something with run, so it is only a picture. Call design now with the complete script: sizes, loads and requirements as uei.input, a uei.sheet drawing with v.dim(..., input=key), and the simulation. Then give the complete answer again.]"}]
+                        continue
+                    make_design(chat, drawn["title"], "First version", drawn["code"], {}, "UEI")  # Never leave the person with only a picture.
                 short, full = written(reply) if chat.get("nucle") else (reply, "")
                 if full and re.search(r"\d|\[\[", full):  # Nobody relies on a solution that was only worked out once.
                     say(kind="draft", solution=full)
@@ -881,6 +927,8 @@ def solve(chat, words, spot=""):
                     except Trouble as trouble:
                         print(f"The second check was not finished: {trouble}", file=sys.stderr)
                         agreed, why, doubt = None, "", "The second check could not be finished, so confirm the main numbers before you rely on them."
+                    finally:
+                        chat["checking"] = False
                     if agreed is False and checks < 2:
                         checks += 1
                         chat["status"] = "Correcting the solution"
@@ -896,10 +944,12 @@ def solve(chat, words, spot=""):
                 say(kind="answer", text=short or "The full solution is in Working.", **({"solution": full} if full else {}))
                 if doubt:
                     say(kind="note", text=doubt, bad=True)
+                if full and chat.get("simple"):
+                    say(kind="note", text="The better AI models were busy or used up, so a simpler one did part of this work. It makes more mistakes. It is worth asking again later.", bad=True)
                 more = re.sub(r"^The design fails its own checks: .*?\.(?=\s|$)", "", chat["unfinished"]).strip()  # Failed checks are shown anyway.
                 if fresh and more:
                     say(kind="note", text=f"This design is not good enough yet, so do not use it. {more} Send \"try again\" to let UEI carry on.", bad=True)
-                if fresh and turn["runs"] and (hours := only_the_simplest()):
+                if fresh and turn["runs"] and not chat.get("nucle") and (hours := only_the_simplest()):
                     say(kind="note", text=f"Today's free allowance of the better AI models is used up, so a simpler one did this work. The better ones are back in about {hours} hour{'s' if hours > 1 else ''}. It is worth asking again then.", bad=False)
                 return
             if reply:
