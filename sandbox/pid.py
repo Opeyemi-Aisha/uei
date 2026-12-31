@@ -215,6 +215,7 @@ def draw(p, title, per=3):
     for n, spread in enumerate(pages, 1):
         page = [u for u, _ in spread]
         sheet = Bigger(f"{title}, P&ID {n} of {len(pages)}")
+        sheet.free = True
         g, xs = Page(sheet, p), [100 + 112 * i for _, i in spread]
         joined = [next((s for s in a.outs if s.total > 0 and (s in b.ins or s.goes == b.tag)), None) for a, b in zip(page, page[1:])]
         for i, (u, x) in enumerate(zip(page, xs)):
@@ -323,10 +324,10 @@ def draw(p, title, per=3):
                 g.line((bx, MID), (bx, MID + 10.8), layer="thin")
                 inn, back, what = {"fired": ("Fuel gas", None, "fuel"), "steam": ("LP steam", "Condensate", "steam"), "steam raising": ("BFW", "Steam", "bypass"), "reboiler": ("Solvent", "To stripper", "solvent"), "cooling water": ("CWS", "CWR", "water"), "chilled": ("Refrigerant", "Return", "refrigerant"), "electric": ("Power", None, "power"), "air": ("Air", None, "fan speed")}.get(u.by, ("Utility", None, "utility"))
                 g.flow((x - 7, 100), (x - 7, foot + (1.3 if u.by != "fired" else 0)))
-                sheet.text(x - 9, 95, inn, 1.9, "middle")
+                sheet.text(x - 8.2, 98, inn, 1.9, "end")
                 if back:
                     g.flow((x + 7, foot + 1.3), (x + 7, 100))
-                    sheet.text(x + 9, 95, back, 1.9, "middle")
+                    sheet.text(x + 8.2, 98, back, 1.9)
                 at = g.valve(x - 7, 116, up=True, tag=f"TV-{k}", side=-1)
                 g.signal((bx + 5.2, MID + 16), (bx + 9, MID + 16), (bx + 9, 107), (at[0] - 3, 107), (at[0] - 3, at[1]), at)
                 note(tag, f"Outlet temperature of {u.tag}", f"moves TV-{k}, the {what} valve")

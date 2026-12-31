@@ -1169,6 +1169,7 @@ class Plant:
         for n, page in enumerate(pages, 1):
             what = "main line" if n <= math.ceil(len(line) / size) else "services"
             d = Sheet(f"{title}, flow diagram {n} of {len(pages)}: {what}" if len(pages) > 1 else f"{title}, process flow diagram")
+            d.free = True
             at = {t: (57 + 74 * (k % wide), 240 - 82 * (k // wide)) for k, t in enumerate(page)}
             half = {t: [v * .42 for v in UNITS[self._drawn(find[t])["kind"]][:2]] for t in page}
             place = lambda t: f"{t}, sheet {sheet_of[t]}" if sheet_of[t] != n else t

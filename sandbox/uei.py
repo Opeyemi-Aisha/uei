@@ -64,8 +64,8 @@ def assume(text):
     _add({"kind": "assume", "text": _short(text, 600)})
 
 
-def plot(title, x, series, x_label="", y_label="", marks=None):
-    """marks: names to write along the x axis instead of the numbers. A series may have gaps (nan)."""
+def plot(title, x, series, x_label="", y_label="", marks=None, points=()):
+    """points: names of series that are shown as separate points, such as measurements. marks: names to write along the x axis instead of the numbers. A series may have gaps (nan)."""
     xs = _list(x, "plot x")
     _need(isinstance(series, dict) and 1 <= len(series) <= 8, "plot series must be a dict with 1 to 8 named lists")
     pick = np.unique(np.linspace(0, len(xs) - 1, min(800, len(xs))).round().astype(int))
@@ -74,7 +74,7 @@ def plot(title, x, series, x_label="", y_label="", marks=None):
         ys = _list(values, f'plot series "{name}"', blank=True)
         _need(sum(y is not None for y in ys) > 1, f'plot series "{name}" needs at least 2 finite numbers')
         _need(len(ys) == len(xs), f'plot series "{name}" has {len(ys)} values but x has {len(xs)}')
-        lines.append({"name": _short(name), "y": [ys[i] for i in pick]})
+        lines.append({"name": _short(name), "y": [ys[i] for i in pick], **({"points": True} if name in points else {})})
     _add({"kind": "plot", "title": _short(title), "x": [xs[i] for i in pick], "series": lines, "marks": [_short(marks[i], 24) for i in pick] if marks else None, "xLabel": _short(x_label), "yLabel": _short(y_label)})
 
 
@@ -205,6 +205,21 @@ def Plant(title, build, **settings):
 def shell_and_tube(**options):
     from exchangers import ShellAndTube
     return ShellAndTube(**options)
+
+
+def data(name=None):
+    from matching import data as read
+    return read(name)
+
+
+def seconds(cells):
+    from matching import seconds as read
+    return read(cells)
+
+
+def match(*args, **options):
+    from matching import match as go
+    return go(*args, **options)
 
 
 def log(*parts):

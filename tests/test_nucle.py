@@ -48,7 +48,7 @@ class Stand(Quiet):
 
     def do_POST(self):
         q = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); seen.append(q); m = q["messages"]
-        words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[The design in")[0]
+        words = [x for x in m if x["role"] == "user"][-1]["content"].split("\n\n[")[0]
         self.send_response(200); self.end_headers()
         def send(**d): self.wfile.write(f"data: {json.dumps({'choices': [{'delta': d}]})}\n\n".encode()); self.wfile.flush()
         def tool(name, **a): send(tool_calls=[{"index": 0, "id": "c1", "function": {"name": name, "arguments": json.dumps(a)}}])
@@ -63,6 +63,9 @@ class Stand(Quiet):
         elif "hopeless" in m[1]["content"]: talk(FULL.replace("Heat of", "A 5 mistake here. Heat of"))
         elif "elsewhere" in words and not done: tool("Weather_tool__get_weather", city="Lagos")
         elif "picture" in m[1]["content"]: talk(FULL) if done else tool("run", title="Vessel", code=PICTURE)
+        elif "plant" in words and not done: tool("design", title="Methanol plant", change="First version", code=scripts.METHANOL.replace("uei.", "nucle."))
+        elif "measured" in words and not done: tool("design", title="Step test", change="First version", code=MATCHED.replace("uei.", "nucle."))
+        elif "move" in words and not done: tool("arrange", moves=[{"sheet": "P&ID 1", "thing": "K-101", "right": 10, "up": 12}, {"sheet": "flow diagram", "thing": "stream 2", "right": 0, "up": 9}] if "nowhere" not in words else [{"sheet": "P&ID 1", "thing": "X-9", "right": 1, "up": 1}])
         elif "unsure" in words: tool("ask", message="Two things decide the size.", questions=[{"question": "How much must it carry?", "unit": "kg/s", "suggestion": "12"}, {"question": "Which matters more?", "options": ["Low cost", "Small size"], "suggestion": "Small size"}])
         elif "design" in words and not done: tool("plan", disciplines=["Process", "Mechanical"], steps=["Understand the problem", "Configure the design in uei.Plant with nucle.shell_and_tube and\nuei parts", "Size it", "Check it"], find="The size that does the job, and proof that it works.")
         elif "design" in words and len(done) == 1: tool("design", title="Heat exchanger", change="First version", code=(PART if "part" in words else scripts.COOLER).replace("uei.", "nucle."))
@@ -70,6 +73,14 @@ class Stand(Quiet):
         else: talk(DESIGNED if "design" in words and "part" not in words else FULL)
 
 
+MATCHED = '''
+d = uei.data("step test.csv")
+def model(t, K, T, L):
+    return 20 + K * 5 * np.where(t > L, 1 - np.exp(-(t - L) / T), 0)
+import numpy as np
+m = uei.match("Step test", d["Time"], d["Temperature"], model, {"Gain": (1, .1, 20, "°C per %"), "Time constant": (1, .1, 100, "min"), "Dead time": (1, 0, 30, "min")}, "time, min", "temperature, °C", unit="°C")
+'''
+MEASURED = "Time, min;Temperature, °C\n" + "\n".join(f"{t/2:g};{20 + (12 * (1 - 2.718281828 ** (-(t/2 - 4) / 9)) if t > 8 else 0) + [.1, -.08, .03, -.05][t % 4]:.3f}".replace(".", ",") for t in range(121))
 PART = scripts.BRACKET
 # What a careless AI does: a study with a drawing, and no value that can be changed.
 PICTURE = '''
@@ -149,6 +160,24 @@ if __name__ == "__main__":
         _, e = follow(call("/api/edit", {"chat": again, "values": {}, "version": 2, "again": True, "from": "nucle"}, ada)); assert e[0]["version"] == 2 and length(e[0]) == 3 and e[0]["effect"] is None
         _, e = follow(call("/api/edit", {"chat": again, "values": {}, "version": 1, "again": True, "from": "nucle"}, ada)); assert e[0]["version"] == 1 and length(e[0]) not in (3, 5)
         old = json.loads(kept["body"]); size = len(kept["body"]); assert size < 120_000, size
+        # Things on the diagrams can be moved by hand or by words. That is a version too, and it stays with the later ones.
+        eve = token("eve"); four, e = follow(ask("a plant", eve)); d = next(x for x in e if x["kind"] == "design"); assert d["layout"] is None and any(s.get("free") for s in d["show"])
+        put = lambda to, layout, who=eve, chat=four, base=1: call("/api/arrange", {"chat": chat, "version": base, "to": to, "at": 5, "layout": layout, "from": "nucle"}, who)
+        mine = {"P&ID 1": {"m": {"K-101": [20, 0]}, "r": {"1003": {"p": [[1, 2], [3, 2]], "e": [[0, 0], [0, 0]]}}}}
+        assert put(2, mine)[0] == 200 and put(2, mine)[0] == 200 and put(4, mine)[0] == 400 and put(1, mine)[0] == 400 and put(3, mine, ben)[0] == 404 and put(3, {"a": {"m": {"b": [1, "x"]}}})[0] == 400 and put(3, [1])[0] == 400
+        _, e = follow(ask("move it up", eve, chat=four)); m = next(x for x in e if x["kind"] == "arranged"); assert (m["version"], m["from"], m["by"]) == (3, 2, "Nucle") and m["layout"]["P&ID 1"]["m"]["K-101"] == [30, 12] and m["layout"]["flow diagram"]["s"]["2"] == [0, 9] and "r" in m["layout"]["P&ID 1"], m
+        told = [q for q in seen if q["messages"][-1]["role"] == "tool"][-1]["messages"][-1]["content"]; assert "Moved." in told and "K-101 (" in told, told
+        _, e = follow(ask("move nowhere", eve, chat=four)); assert not any(x["kind"] == "arranged" for x in e)
+        _, e = follow(call("/api/edit", {"chat": four, "values": {"purge": 6}, "from": "nucle"}, eve)); assert e[0]["version"] == 4 and e[0]["layout"] == m["layout"]
+        kept = call(f"/api/save?id={four}")[1]; five, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, eve)); assert e[1]["layout"] == m["layout"] and [v["change"] for v in e[0]["list"]][1:3] == ["Moved things on the drawing"] * 2
+        _, e = follow(call("/api/edit", {"chat": five, "values": {}, "version": 2, "again": True, "from": "nucle"}, eve)); assert e[0]["layout"] == mine
+        # Measured data from a file: the model is matched to them, and stays so after the project is opened again
+        fay = token("fay"); assert ask("measured", fay, files=[{"name": "x", "text": "1" * 300_000}])[0] == 413 and ask("measured", fay, files="x")[0] == 400
+        six, e = follow(ask("measured", fay, files=[{"name": "../step test.csv", "text": MEASURED}])); assert sum(x["kind"] == "design" for x in e) == 1; d = next(x for x in e if x["kind"] == "design"); found = {i["name"]: i["value"] for i in d["inputs"]}
+        assert abs(found["Gain"] - 2.4) < .05 and abs(found["Time constant"] - 9) < .5 and abs(found["Dead time"] - 4) < .3, found
+        assert "'Temperature, °C': 121 numbers from" in json.dumps(seen[-1], ensure_ascii=False) or any("121 numbers" in json.dumps(q) for q in seen); assert [c["passed"] for c in d["show"] if c["kind"] == "check"] == [True, True]
+        kept = call(f"/api/save?id={six}")[1]; seven, e = follow(call("/api/open", {"saved": kept, "from": "nucle"}, fay)); assert e[1]["kind"] == "design"
+        _, e = follow(call("/api/edit", {"chat": seven, "values": {"gain": 3}, "from": "nucle"}, fay)); assert e[0]["effect"]["failed"] == ["The model follows the measured data"], e[0]["effect"]
         # The daily limits: problems first, then all messages
         follow(ask("explain again", ada)); no = ask("explain once more", ada); assert no[0] == 429 and "3 new problems" in no[1]["error"], no
         for _ in range(3): follow(ask("explain more", ada, chat=one))
