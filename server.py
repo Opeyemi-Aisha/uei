@@ -509,7 +509,7 @@ def pick_model(chat):
                 return m
         soonest, why = min(resting[m] for m in MODELS)
         if soonest - now > 90:
-            raise Trouble("UEI has used all of its free AI for today. Please come back tomorrow. You can still open your designs and change their values, because that does not need the AI.")
+            raise Trouble(("Nucle has reached its AI limit" if chat.get("nucle") else "UEI has used all of its free AI") + " for today. Please come back tomorrow. You can still open your designs and change their values, because that does not need the AI.")
         chat["status"] = "Waiting a moment for the AI"
         for _ in range(int((soonest - now) * 4) + 1):
             if chat["stop"]:
