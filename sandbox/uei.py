@@ -238,6 +238,11 @@ def __getattr__(name):
     raise AttributeError(f"there is no uei.{name}")
 
 
+def Building(*args, **options):
+    from buildings import Building as B
+    return B(*args, **options)
+
+
 def shell_and_tube(**options):
     from exchangers import ShellAndTube
     return ShellAndTube(**options)

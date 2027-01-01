@@ -39,35 +39,45 @@ class Concrete:
     def section(self, layers, h, width, N=0.0):
         """The moment that a section carries together with an axial force N in kN (compression positive), by strains. layers: [(depth from the top in mm, mm² of steel)].
         width is the width in mm, or a function of the depth, so that T-beams and circles work too. Returns M in kNm about mid-depth, x, and the strain of the lowest steel."""
+        M, x, e, low, high = self._carry(layers, h, width, np.array([float(N)]))
+        uei._need(low <= N <= high, f"the section cannot carry this axial force. It can carry {low:.0f} to {high:.0f} kN")
+        return {"M": float(M[0]), "x": float(x[0]), "strain": float(e[0])}
+
+    def _carry(self, layers, h, width, N):
+        """section for many axial forces at once: the moments, x, the strains of the lowest steel, and the range of forces that is possible."""
         y, dy = (np.arange(600) + .5) * h / 600, h / 600
         w = np.array([width(v) for v in y]) if callable(width) else np.full(600, float(width))
         mid = np.sum(w * y) / np.sum(w)
         deep, As = np.array([l[0] for l in layers], float), np.array([l[1] for l in layers], float)
+        curve = lambda e: np.where(e <= 0, 0, np.where(e < .002, self.fcd * (1 - (1 - np.minimum(e, .002) / .002) ** 2), self.fcd))
 
         def forces(x):
-            if x <= h:
-                strain = lambda v: .0035 * (1 - v / x)
-            else:  # Wholly in compression: the strain turns about 0.002 at 3/7 of the depth.
-                strain = lambda v: .002 * (x - v) / (x - 3 * h / 7)
-            e = strain(y)
-            c = np.where(e <= 0, 0, np.where(e < .002, self.fcd * (1 - (1 - np.minimum(e, .002) / .002) ** 2), self.fcd))
-            es = strain(deep)
-            s = np.clip(es * 200e3, -self.fyd, self.fyd) - np.interp(deep, y, c)
-            return (np.sum(c * w) * dy + np.sum(s * As)) / 1e3, (np.sum(c * w * (mid - y)) * dy + np.sum(s * As * (mid - deep))) / 1e6, es.min()
-        lo, hi = 1e-3 * h, 60 * h
-        uei._need(forces(lo)[0] <= N <= forces(hi)[0], f"the section cannot carry this axial force. It can carry {forces(lo)[0]:.0f} to {forces(hi)[0]:.0f} kN")
-        for _ in range(200):
-            x = math.sqrt(lo * hi)
-            lo, hi = (x, hi) if forces(x)[0] < N else (lo, x)
+            x = x[:, None]
+            # Above x = h the section is wholly in compression: the strain turns about 0.002 at 3/7 of the depth.
+            strain = lambda v: np.where(x <= h, .0035 * (1 - v / x), .002 * (x - v) / np.where(x <= h, 1, x - 3 * h / 7))
+            c, es = curve(strain(y)), strain(deep)
+            place = np.clip(deep / dy - .5, 0, 599)
+            i = np.minimum(place.astype(int), 598)
+            beside = c[:, i] + (c[:, i + 1] - c[:, i]) * (place - i)
+            s = np.clip(es * 200e3, -self.fyd, self.fyd) - beside
+            return (c @ w * dy + s @ As) / 1e3, (c @ (w * (mid - y)) * dy + s @ (As * (mid - deep))) / 1e6, es.min(axis=1)
+        lo, hi = np.full(len(N), 1e-3 * h), np.full(len(N), 60.0 * h)
+        low, high = forces(np.array([1e-3 * h, 60 * h]))[0]
+        for _ in range(60):
+            x = np.sqrt(lo * hi)
+            less = forces(x)[0] < N
+            lo, hi = np.where(less, x, lo), np.where(less, hi, x)
         _, M, e = forces(x)
-        return {"M": M, "x": x, "strain": e}
+        return M, x, e, low, high
 
     def interaction(self, layers, h, width, points=40):
         """The N-M curve of a column: arrays N (kN) and M (kNm)."""
         total = sum(l[1] for l in layers)
         A = h * width if not callable(width) else sum(width((i + .5) * h / 600) for i in range(600)) * h / 600
         N = np.linspace(-.98 * total * self.fyd / 1e3, (.995 * A * self.fcd + total * (min(400, self.fyd) - self.fcd)) / 1e3, points)
-        return N, np.array([self.section(layers, h, width, float(n))["M"] for n in N])
+        M, _, _, low, high = self._carry(layers, h, width, N)
+        uei._need(low <= N[0] and N[-1] <= high, "the section is too small for its bars")
+        return N, M
 
     def shear(self, V, b, d, As, N=0.0, h=None, fywk=None):
         """Shear of a beam or slab, V in kN and b the smallest width (6.2). N in kN, compression positive. Returns VRdc, whether links are needed, cot, links as Asw/s in mm²/m,

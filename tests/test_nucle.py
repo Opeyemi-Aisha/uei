@@ -67,6 +67,7 @@ class Stand(Quiet):
         elif "elsewhere" in words and not done: tool("Weather_tool__get_weather", city="Lagos")
         elif "picture" in m[1]["content"]: talk(FULL) if done else tool("run", title="Vessel", code=PICTURE)
         elif "a plant" in m[1]["content"] and m[-1]["content"].startswith("[Not finished yet"): talk(FULL.replace("## The", "## Layout\n\n" + ART + "\n\n## The", 1))
+        elif "school" in words and not done: tool("design", title="School building", change="First version", code=SCHOOL)
         elif "plant" in words and not done: tool("design", title="Methanol plant", change="First version", code=scripts.METHANOL.replace("uei.", "nucle."))
         elif "measured" in words and not done: tool("design", title="Step test", change="First version", code=MATCHED.replace("uei.", "nucle."))
         elif "move" in words and not done: tool("arrange", moves=[{"sheet": "P&ID 1", "thing": "K-101", "right": 10, "up": 12}, {"sheet": "flow diagram", "thing": "stream 2", "right": 0, "up": 9}] if "nowhere" not in words else [{"sheet": "P&ID 1", "thing": "X-9", "right": 1, "up": 1}])
@@ -105,6 +106,8 @@ v.text(2, 0, f"{P_bar:g} bar inside", anchor="middle")
 s.done()
 uei.result("Hoop stress", P_bar * 1e5 * r_i / t / 1e6, "MPa")
 '''
+SCHOOL = '''b = nucle.Building(x=[5]*6, y=[6, 3, 6], heights=[3.5]*4, open_spaces=[{"storey": 1, "x": (0, 10), "y": (0, 15)}], floor=3, corridor={"y": (6, 9)}, corridor_load=4, roof=1.5, wind=40, soil=100, water=1.5, stairs={"x": (25, 30), "y": (6, 9)}, title="School building")
+b.report(); b.drawing(); b.show()'''
 if __name__ == "__main__":
     N = key("good"); key("bad")
     threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 9932), Stand).serve_forever, daemon=True).start()
@@ -148,6 +151,9 @@ if __name__ == "__main__":
         assert e[0]["steps"][1] == "Configure the design in the plant simulator with the heat exchanger model and\nNucle parts", e[0]["steps"]
         words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"by Nucle" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
         named = {s["name"] for s in d["show"] if s["kind"] in ("result", "step")} | {i["name"] for i in d["inputs"]}; assert {"Heat duty", "Shell diameter", "Tube length"} <= named, sorted(named)
+        # A whole building, with a check for every part that was asked for, whose sizes can be changed on the drawing
+        four, e = follow(ask("a school. Design the slabs, beams, columns, stairs and foundation.", token("civ"))); d = next(x for x in e if x["kind"] == "design"); checks = [i for i in d["show"] if i["kind"] == "check"]
+        assert len(checks) > 18 and all(i["passed"] for i in checks) and sum(x["kind"] == "design" for x in e) == 1 and {"storey_height", "column_size", "slab_thickness"} <= {t.get("i") for s in d["show"] if s["kind"] == "sheet" for t in s["items"]}, [i["name"] for i in checks if not i["passed"]]
         # Something that was only drawn becomes a design whose sizes can be changed on the drawing
         three, e = follow(ask("just a picture", token("dee"))); d = next(x for x in e if x["kind"] == "design"); keys = {i["key"]: i for i in d["inputs"]}
         assert {i["name"] for i in d["inputs"]} == {"Inner radius", "Wall", "Inside pressure", "Length"} and keys["wall"]["unit"] == "mm", d["inputs"]

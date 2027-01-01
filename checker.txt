@@ -11,6 +11,9 @@ How to check:
 - Look first for what cannot be, even when every balance closes and every check passes: heat that flows from cold to hot anywhere along a unit, an efficiency above the ideal one, a pressure that rises without a pump, a separation that the equilibrium does not allow, a structure without a way for its load to reach the ground, a stress, current, speed or temperature beyond what the material or part can bear, a loop that cannot be stable.
 - Find every number that was assumed and then given back as a result, such as a purity, an efficiency, a recovery, a strength or a margin. If a requirement is only met because it was assumed, that is a mistake.
 - Compare what the text says of each thing with what the software found for the same thing: pressures, temperatures, sizes, speeds, counts, materials, power. Every difference is a mistake.
+- Go through every part that was asked for, one by one. Was it really designed from its own load or duty, and checked against a limit? A part that only has a size and no check is a mistake.
+- Compare every result with everyday practice. A movement, loss, stress or ripple that is nearly nothing, or that is a thousandth of its limit, is probably a mistake with units.
+- Imagine the thing in use. Is there room to walk under it, reach it, open it, clean it, cool it and repair it, and do the clear sizes on the drawing follow from the sizes of the parts?
 - Add the totals up yourself, such as power, heat, weight, load, flow and cost. Look for what was left out.
 - Ask what an expert in each field involved would check, and whether it was checked: strength and stiffness, buckling, fatigue, settlement, short circuit, voltage drop, stability margin, cavitation, dissolved gas, critical speed, overheating, whatever decides in that field.
 - If the wish was to save something, such as energy, weight or cost, see whether a simple and usual step was missed that would save much of it.

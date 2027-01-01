@@ -23,6 +23,69 @@ def wrap(text, width):
     return lines
 
 
+def _box(t, room=.0):
+    """The four corners of a label, and the directions along it and up."""
+    w, h, a = (.56 if t.get("b") else .53) * t["z"] * len(t["s"]), .74 * t["z"], math.radians(t.get("r", 0))
+    along, up = (math.cos(a), math.sin(a)), (-math.sin(a), math.cos(a))
+    left = {"start": 0, "middle": -w / 2, "end": -w}[t["a"]]
+    return [(t["x"] + along[0] * u + up[0] * v, t["y"] + along[1] * u + up[1] * v) for u, v in ((left - room, -room), (left + w + room, -room), (left + w + room, h + room), (left - room, h + room))], along, up
+
+
+def _apart(a, b):
+    """Is there a line between two boxes with four corners?"""
+    for p in (a, b):
+        for i in (0, 1):
+            n = (p[i + 1][1] - p[i][1], p[i][0] - p[i + 1][0])
+            x, y = [n[0] * q[0] + n[1] * q[1] for q in a], [n[0] * q[0] + n[1] * q[1] for q in b]
+            if max(x) <= min(y) + 1e-9 or max(y) <= min(x) + 1e-9:
+                return True
+    return False
+
+
+def tidy(items, notes=(0, 0)):
+    """Labels that lie on each other, on the title block or over the edge of the sheet are moved to the nearest free place. Returns how many could not be placed well."""
+    words = [i for i in items if i["t"] == "text" and i["s"].strip()]
+    for t in words:
+        if t.get("u"):  # The text of a dimension that is longer than its line.
+            room = math.dist(t["u"], t["v"])
+            t["z"] = round(max(min(t["z"], 2.6), min(t["z"], .92 * room / (.53 * len(t["s"])))), 2)
+    words.sort(key=lambda t: (not t.get("u"), not t.get("i"), bool(t.get("b")), -t["z"]))
+    block = lambda l, b, r, t: [(l, b), (r, b), (r, t), (l, t)]
+    placed, lost = [block(250, 10, 410, 28)] + ([block(14, 11, 14 + notes[0], 12 + notes[1])] if notes[0] else []), 0
+    lines = [(p, q) for i in items if i["t"] == "poly" for p, q in zip(i["p"], i["p"][1:] + ([i["p"][0]] if i.get("c") else []))]
+    for t in words:
+        def cost(dx, dy, z):
+            x, y, size = t["x"], t["y"], t["z"]
+            t.update(x=x + dx, y=y + dy, z=z)
+            box = _box(t, .9 if t.get("i") or t.get("u") else .25)[0]
+            t.update(x=x, y=y, z=size)
+            out = sum(max(0, 11.5 - p[0], p[0] - 408.5) + max(0, 11 - p[1], p[1] - 286) for p in box)
+            hits = sum(not _apart(box, o) for o in placed)
+            return hits * 1000 + out * 100, box
+        first, box = cost(0, 0, t["z"])
+        if first:
+            _, along, up = _box(t)
+            w, h, best = .53 * t["z"] * len(t["s"]), 1.25 * t["z"], None
+            for z in (t["z"], max(t["z"] * .8, 2.6)):
+                for u in (0, -.25, .25, -.5, .5, -.75, .75, -1.05, 1.05):
+                    for v in (0, 1, -1, .5, -.5, 2, -2, 3, -3, 4, -4, 5, -5):
+                        dx, dy = along[0] * u * w + up[0] * v * h, along[1] * u * w + up[1] * v * h
+                        bad, b = cost(dx, dy, z)
+                        if best and bad > best[0]:
+                            continue
+                        over = sum(not _apart(b, [p, q, q, p]) for p, q in lines if min(p[0], q[0]) < max(c[0] for c in b) and max(p[0], q[0]) > min(c[0] for c in b) and min(p[1], q[1]) < max(c[1] for c in b) and max(p[1], q[1]) > min(c[1] for c in b))
+                        rank = (bad, math.hypot(dx, dy) + 2.5 * over + (z < t["z"]) * 4)
+                        if best is None or rank < best[:2]:
+                            best = (*rank, dx, dy, z, b)
+                if best[0] == 0:
+                    break
+            lost += best[0] >= 1000
+            t.update(x=round(t["x"] + best[2], 2), y=round(t["y"] + best[3], 2), z=round(best[4], 2))
+            box = best[5]
+        placed.append(box)
+    return lost
+
+
 class Sheet:
     """Everything here is in millimetres from the bottom left of a 420 by 297 sheet."""
 
@@ -92,6 +155,9 @@ class Sheet:
 
     def done(self, name=None, keep=True):
         """Finish the drawing: add the frame and title block, show it and save a DXF."""
+        if uei.BRAND == "Nucle" and not self.free:
+            self.lost = tidy(self.items, (max((2.5 * TEXT * .5 * len(n) for n in self.notes[:5]), default=0), 6 * len(self.notes[:5])))
+            self.items.sort(key=lambda i: i["t"] == "text")  # Labels lie on top of the lines.
         ink, drawn = "outline", len(self.items)
         self.poly([(10, 10), (410, 10), (410, 287), (10, 287)], ink)
         self.poly([(250, 10), (410, 10), (410, 28), (250, 28)], ink, "mint")

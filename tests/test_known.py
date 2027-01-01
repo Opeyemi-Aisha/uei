@@ -65,6 +65,15 @@ A = math.pi/4*t.d**2; vo = q*o.Bo(P, T)*5.614583/86400/A; vg = q*(500-o.Rs(P, T)
 uei.result("gradient by fluids", Beggs_Brill(m=(rl*vo+rg*vg)*A*.45359237, x=rg*vg/(rl*vo+rg*vg), rhol=rl*k, rhog=rg*k, mul=o.viscosity(P, T)/1000, mug=G.viscosity(P, T)/1000, sigma=.028, P=P*6894.757, D=t.d*.3048, angle=90, L=.3048, roughness=.0006*.0254, acceleration=True)/6894.757, "psi/ft")
 p, q, most = w.inflow(1.0, 2000, 2000); uei.result("vogel", most, "STB/d")
 ''', [("z", .7766, .005, "Standing and Katz' chart"), ("pb", 1890, .001, "Standing's equation by hand"), ("rs", 350, .001, "the same, turned round"), ("gradient", "gradient by fluids", .03, "fluids"), ("vogel", 2000 / 1.8, .001, "Vogel")]),
+"Concrete buildings": ('''
+import math, numpy as np
+b = uei.Building(x=[5]*6, y=[6, 3, 6], heights=[3.5]*4, open_spaces=[{"storey": 1, "x": (0, 10), "y": (0, 15)}], floor=3, corridor={"y": (6, 9)}, corridor_load=4, roof=1.5, wind=40, soil=100, water=1.5, stairs={"x": (25, 30), "y": (6, 9)}); b.report(); s = b.best
+X = np.linspace(-10, 10, 51); D = b.E*.4**3/12/.96; k = 40000; lu, M = s._plate(X, X, 400, k); F = np.zeros((3*51*51, 1)); F[3*(25*51+25)] = 1000; u = lu.solve(F)
+uei.result("plate", u[3*(25*51+25), 0]*1000, "mm"); uei.result("plate by hand", 1000/8/math.sqrt(k*D)*1000, "mm"); uei.result("soil carries", u[::3].sum()*k*.16, "kN")
+one = uei.Building(x=[6], y=[5], heights=[3], title="one bay"); t = one.best; r = next(r for r in t.runs if r["axis"] == 0); f = t.forces[0, r["rods"]]; sag, ends = f[:, 4].max(), -(f[0, 4] - f[-1, 10])/2
+g, w = t.dead(1)*2.5, 25*t.w["x"]/1000*(t.h["x"] - t.slab)/1000 + one.facade; uei.result("beam", sag + ends, "kNm"); uei.result("beam by statics", g*(3*36 - 4*2.5**2)/24 + w*36/8, "kNm")
+uei.result("checks that fail", str(sum(not i["passed"] for i in uei._show if i["kind"] == "check")))
+''', [("plate", "plate by hand", .02, "Westergaard, load on a plate on springs"), ("soil carries", 1000, .01, "balance"), ("beam", "beam by statics", .002, "moments of a loaded beam add up to w L²/8")]),
 "Pipes and valves": ('''
 import fluids
 uei.result("friction", fluids.friction_factor(Re=1e5, eD=1e-4)); uei.result("orifice", fluids.differential_pressure_meter_solver(D=.07366, D2=.05, P1=200000., P2=183000., rho=999.1, mu=.0011, k=1.33, meter_type="ISO 5167 orifice", taps="D"), "kg/s")

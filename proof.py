@@ -111,6 +111,66 @@ def empty_checks(code):
     return found
 
 
+# ---------- Values that cannot be right, and parts that nobody checked ----------
+
+CLOSE = re.compile(r"balance|agree|differ|equal|same|error|residual|closure|closes|converge|settled|match|second method|by hand|leak|tolerance|accura|mesh|steady|uplift|impurit|loss of|emission|probabil|failure rate|risk", re.I)
+AMOUNT = re.compile(r"(?<![\w.])(-?\d[\d,]*(?:\.\d+)?(?:e-?\d+)?)\s*(%|°C|[A-Za-zµΩ·/²³^\d]*[A-Za-zµΩ²³])?")
+MOVES = re.compile(r"deflection|drift|sway|sag\b|displacement|settlement|movement|bend(?:s|ing) down", re.I)
+
+
+def unlikely(show):
+    """Checked values that are nothing, or less than a thousandth of their limit, in any field. Most of them come from mixed-up units. Returns them in words."""
+    out = []
+    for i in show:
+        if i["kind"] == "check" and i["passed"] and not CLOSE.search(i["name"] + " " + i["detail"]):
+            found = [(float(v.replace(",", "")), (u or "").rstrip(".")) for v, u in AMOUNT.findall(i["detail"])]
+            for n, (v, u) in enumerate(found):
+                others = [w for k, (w, x) in enumerate(found) if k != n and u and x == u]
+                if u and others and abs(v) < .001 * max(map(abs, others)):
+                    out.append(f"{i['name']}: {i['detail'][:160]}")
+                    break
+        elif i["kind"] == "result" and isinstance(i["value"], (int, float)) and MOVES.search(i["name"]) and abs(i["value"]) * {"mm": 1, "cm": 10, "m": 1000}.get(i["unit"], 0) < .005 and i["unit"] in ("mm", "cm", "m"):
+            out.append(f"{i['name']} = {i['value']:.3g} {i['unit']}")
+    return out[:6]
+
+
+NOT_PARTS = {"it", "them", "this", "that", "everything", "all", "building", "system", "plant", "structure", "solution", "design", "way", "method", "one", "best", "size", "cost", "drawing", "calculation", "simulation", "report", "result", "detail"}
+
+
+def parts(text):
+    """The separate things that the person asked to design, such as slabs, beams and stairs, when they named them in a list."""
+    out = []
+    for m in re.finditer(r"\b(?:design|size|dimension|select|specify)\b(?!\s+(?:load|life|temperature|pressure|code|speed|flow|of)\b)\s+([^.;:?!\n()]{4,300})", text, re.I):
+        said = re.split(r"\b(?:so that|such that|which|that|to|using|with|for|under|according|in order|if|when|from|by|at|on|and (?:show|give|check|prove|calculate|find|explain|draw|simulate|tell|make|state))\b", m[1], maxsplit=1)[0]
+        pieces = [p.strip() for p in re.split(r",|\band\b|&|\bplus\b", said) if p.strip()]
+        if len(pieces) < 2:
+            continue
+        for p in pieces:
+            words = re.findall(r"[A-Za-z][A-Za-z\-]+", p)
+            if words and len(words) <= 5 and words[-1].lower() not in NOT_PARTS and len(words[-1]) > 3:
+                out.append(" ".join(w for w in words if w.lower() not in ("the", "a", "an", "its", "their", "all", "every", "each", "main", "whole")))
+    return list(dict.fromkeys(out))[:12]
+
+
+ALSO = {"footing": ("foundation", "raft", "pile", "pad"), "foundation": ("raft", "footing", "pile", "pad"), "staircase": ("stair",), "girder": ("beam",), "controller": ("control", "loop", "margin"), "exchanger": ("heat", "cooler", "heater"), "earthing": ("earth", "ground"), "cable": ("conductor", "voltage drop"), "protection": ("fuse", "breaker", "trip", "relay")}
+
+
+def unchecked(ask, show):
+    """Parts that the person asked for by name, of which no check says anything."""
+    said = " ".join(i["name"] + " " + i["detail"] for i in show if i["kind"] == "check").lower()
+
+    def stem(w):
+        w = w.lower()
+        w = w[:-3] + "y" if w.endswith("ies") else w[:-1] if w.endswith("s") and not w.endswith("ss") else w
+        return w
+    out = []
+    for p in parts(ask):
+        last = stem(p.split()[-1])
+        if not any(w[:max(4, len(w) - 2)] in said for w in (last, *ALSO.get(last, ()))):
+            out.append(p)
+    return out
+
+
 # ---------- Numbers in the text ----------
 
 UNIT = (r"(?:%|°\s?C|°\s?F|°|K\b|[kMGmµμn]?Pa\b|bar\b|psi\b|atm\b|[kMG]?N(?:/m[²³2]?|/mm[²2]|·?m)?\b|[kMGm]?W(?:/m[²2]?K?)?\b|[kM]?VA[r]?\b|[kMGm]?Wh\b|[kMm]?V\b|[kmµμ]?A\b|[kM]?Ω|ohms?\b|[kMG]?Hz\b|[mµμnp]?F\b|[mµμ]?H\b|[kMG]?J(?:/k[gm]\w*)?\b|"

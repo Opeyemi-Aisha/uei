@@ -485,6 +485,10 @@ def note(model, outcome, began, detail=""):
     print(f"{model} {outcome} after {time.time() - began:.0f} s {detail}", flush=True)
 
 
+class Hold(Exception):
+    """Only the simplest AI is left, and the person has not chosen yet whether it should do the work."""
+
+
 def pick_model(chat):
     """The best model that is not resting. Waits for one if it will be free again soon."""
     if chat.get("nucle") and len(MODELS) > 1:  # Hard problems need a good model, so Nucle waits a few minutes for one before it lets the simplest do the work.
@@ -495,6 +499,8 @@ def pick_model(chat):
                     return m
             back = [resting[m][0] - now for m in MODELS[:-1] if resting[m][1] != "day" and resting[m][0] - now < 100]
             if not back or chat.get("waited", 0) + min(back) > PATIENCE:
+                if chat.get("first") and only_the_simplest():
+                    raise Hold  # Nothing was done yet, so the person can still choose to wait.
                 chat["simple"] = True
                 break
             chat["status"], chat["waited"] = "Waiting for a better AI model, because they are busy", chat.get("waited", 0) + min(back)
@@ -548,7 +554,7 @@ def next_day():
 # ---------- Names ----------
 # Inside the engine the toolkit is called uei. Nucle's AI knows it as nucle, and the person sees neither, only plain words.
 
-TOOLKIT = {"Plant": "the plant simulator", "Part": "the 3D strength model", "Frame": "the frame model", "lightest": "the search for the lightest design", "shell_and_tube": "the heat exchanger model", "sheet": "the drawing", "flowsheet": "the flow diagram", "epanet": "the water network model", "input": "a value you can change", "mesh": "the 3D view", "plot": "the chart", "heatmap": "the coloured map", "result": "the results", "check": "the checks", "ground": "the soil model", "concrete": "the concrete model", "wells": "the well model"}
+TOOLKIT = {"Plant": "the plant simulator", "Part": "the 3D strength model", "Frame": "the frame model", "lightest": "the search for the lightest design", "shell_and_tube": "the heat exchanger model", "sheet": "the drawing", "flowsheet": "the flow diagram", "epanet": "the water network model", "input": "a value you can change", "mesh": "the 3D view", "plot": "the chart", "heatmap": "the coloured map", "result": "the results", "check": "the checks", "ground": "the soil model", "concrete": "the concrete model", "Building": "the concrete building model", "wells": "the well model"}
 
 
 def every_text(thing, change, leave=()):
@@ -927,13 +933,22 @@ def carry_out(chat, name, given, tools, say):
                 lack = "" if "uei.match(" in (code or "") else "there is no drawing that the person can change. Draw it with uei.sheet and v.dim"
             elif all(i.get("free") for i in done["show"] if i["kind"] == "sheet"):  # Diagrams have no sizes.
                 lack = ""
-            elif not re.search(r"uei\.(Plant|shell_and_tube|Frame|Part|lightest|flowsheet|epanet)\(", code or "") and len(joined_) < min(3, len(done["inputs"])):
+            elif not re.search(r"uei\.(Plant|Building|shell_and_tube|Frame|Part|lightest|flowsheet|epanet)\(", code or "") and len(joined_) < min(3, len(done["inputs"])):
                 lack = f"only {len(joined_)} of the {len(sizes)} sizes on the drawing belong to a value that the person can change. Make the main sizes uei.input values and draw them with v.dim(..., input=key)"
             else:
                 lack = ""
             if lack:
                 done["summary"] += f"\nThe design is not finished: {lack}, and call design again now."
                 chat["unfinished"] += f" The drawing cannot be changed properly: {lack}."
+        if done["ok"] and chat.get("nucle") and not only_diagram:  # Each of these is asked only once, because the answer can be that it is right.
+            told = chat.setdefault("told", set())
+            if odd := [o for o in proof.unlikely(done["show"]) if o not in told]:
+                told.update(odd)
+                done["summary"] += "\nNot finished: these values are so small that something is probably wrong, such as metres and millimetres or kN and N mixed up, a load that was left out, or a stiffness that is too large:\n- " + "\n- ".join(odd) + "\nWork each one out again by hand in the script with a simple formula and its units. Correct the cause and call design again now. Only if the small value is really right, say why in the detail of the check."
+            if (bare := proof.unchecked(chat["turns"][-1]["ask"], done["show"])) and "parts" not in told:
+                told.add("parts")
+                done["summary"] += f"\nNot finished: the person asked to design {', '.join(bare)}, but no check says that {'they are' if len(bare) > 1 else 'it is'} good enough. Every part needs its own design from its own loads or duty, and its own uei.check with the computed value against the limit, named after the part. Add what is missing and call design again now."
+                chat["unfinished"] += f" Nothing checks {', '.join(bare)}, which the person asked for."
         kinds, script = {i["kind"] for i in done["show"]}, code or ""
         if done["ok"] and "flowsheet(" in script and "Plant(" not in script and "epanet(" not in script:
             done["summary"] += "\nThe design is not finished: a process plant needs its full simulation, material and energy balances, equipment list and P&IDs. Rebuild it with uei.Plant, p.report(), p.drawing() and p.show(), and call design again now."
@@ -1070,6 +1085,11 @@ def second_opinion(chat, reply):
     else:
         first = "Solve it on your own, with the run tool. Then state your answers with their units. You will see the other engineer's solution after that."
     work += doubtful(chat, "\n\n".join(written(reply)))
+    shown = next((e["show"] for e in reversed(chat["events"]) if e["kind"] == "design"), []) if d else []
+    if bare := proof.unchecked(turn["ask"], shown) if shown else []:
+        work += f"\n\nTheir design has no check at all for: {', '.join(bare)}. Work out yourself whether each of these is good enough."
+    if odd := proof.unlikely(shown):
+        work += "\n\nThese values look far too small. Work each one out:\n- " + "\n- ".join(odd)
     messages = [{"role": "system", "content": prompt}, {"role": "user", "content": with_pictures(chat, f"The problem:\n{told}{files_note(chat)}\n\n{first}")}]
     seen, chat["checking"] = False, True
     for _ in range(12):
@@ -1098,11 +1118,57 @@ def second_opinion(chat, reply):
     raise Trouble("The check did not come to an end.")
 
 
+WAIT, GO = "Wait for the better AI", "Go on now with the simplest AI"
+
+
+def hold(chat, words, say):
+    """When only the simplest AI is left today, a new problem does not start before the person has chosen. Returns what to work on, and whether to stop here."""
+    hours, kept = only_the_simplest(), chat.pop("kept", None)
+    chat["first"] = False
+    if kept:  # They answered, or came back later.
+        said = words.rsplit("What should I do?", 1)[-1]
+        later, short = re.search(r"\bwait\b|\blater\b|\btomorrow\b|\bno\b", said, re.I) and not re.search(r"\bgo on\b|\bnow\b", said, re.I), len(said) < 90
+        if hours and later and short:
+            chat["kept"] = kept
+            chat["turns"].append({"ask": words, "runs": [], "answer": "Waiting for the better AI."})
+            say(kind="answer", text=f"All right, I have not started. The better AI is back in about {hours} hour{'s' if hours > 1 else ''}. Write \"start\" here then, and I will solve it.")
+            return words, True
+        if short:
+            chat["pictures"] = chat.get("pictures") or kept["pictures"]
+            chat["turns"] = [t for t in chat["turns"] if t is not kept["turn"] and t["answer"] != "Waiting for the better AI."]
+            return kept["words"], False
+    if current(chat) or any(t["runs"] for t in chat["turns"]) or len(words) < 60:
+        return words, False
+    chat["first"] = True
+    if not hours:
+        return words, False
+    message = "The better AI models are used up for today. Only the simplest one is left, and it makes more mistakes."
+    turn = {"ask": words, "runs": [], "answer": message}
+    chat["turns"].append(turn)
+    chat["kept"] = {"words": words, "pictures": chat.get("pictures"), "turn": turn}
+    say(kind="ask", message=message, questions=[{"question": f"The better ones are back in about {hours} hour{'s' if hours > 1 else ''}. What should I do?", "unit": "", "suggestion": "", "options": [WAIT, GO]}])
+    return words, True
+
+
+def careful(chat, doubt):
+    """What stands above a solution that should not be trusted yet, wherever it is read or shared."""
+    out = []
+    if chat.get("simple"):
+        out.append("The better AI models were busy or used up, so the simplest one did part of this work. It makes more mistakes.")
+    if doubt:
+        out.append("A second calculation did not agree with everything here, or could not be finished.")
+    return f"**Do not rely on this yet.** {' '.join(out)}\n\n" if out else ""
+
+
 def solve(chat, words, spot=""):
     """Answer one message: plan, ask or design, read what the programs say, and repeat until there is an answer.
     spot says which place on the drawing the person pointed at."""
     say = lambda **event: chat["events"].append(event)
     try:
+        if chat.get("nucle"):
+            words, held = hold(chat, words, say)
+            if held:
+                return
         if chat.get("pictures"):
             read_pictures(chat, say)
         values = None if spot or chat.get("pictures") or not current(chat) else editing.plain_change(words, current(chat).get("inputs"))
@@ -1114,11 +1180,13 @@ def solve(chat, words, spot=""):
         turn = {"ask": words, "runs": [], "answer": ""}
         chat["turns"].append(turn)
         chat["unfinished"], fresh, sent_back = "", not current(chat), 0
+        chat["told"] = set()
         chat["fresh"], chat["met"], checks, doubt, proof = fresh, set(), 0, "", ""
         chat.update(waited=0, simple=False, checking=False, drawn=None, typed=False)
         for _ in range(40 if chat.get("nucle") else 16):
             chat["live"] = ""
             reply, calls = ask_model(chat, messages, tools)
+            chat["first"] = False
             loose = None if calls else re.search(r"```(?:python|py)?\s*\n(.*?\buei\..*?)```", reply, re.S)
             if loose:  # Some small models write the code in their answer instead of calling the tool.
                 calls = [{"id": secrets.token_hex(6), "name": "design" if "uei.input" in loose[1] else "run", "arguments": json.dumps({"title": "Simulation", "change": "First version", "code": loose[1]}), "extra": {}}]
@@ -1170,6 +1238,8 @@ def solve(chat, words, spot=""):
                         proof = why[:600]
                         say(kind="verified", text=proof)
                 turn["answer"] = reply
+                if full:
+                    full = careful(chat, doubt) + full
                 if full and current(chat):  # Each version keeps the solution that belongs to it.
                     current(chat).update(solution=full, verified=proof)
                 say(kind="answer", text=short or "The full solution is in Working.", **({"solution": full} if full else {}))
@@ -1197,6 +1267,10 @@ def solve(chat, words, spot=""):
                     return
                 messages.append({"role": "tool", "tool_call_id": c["id"], "content": told})
         raise Trouble("UEI stopped after many rounds without finishing. Try giving more detail, or ask it to carry on.")
+    except Hold:
+        if chat["turns"] and chat["turns"][-1]["ask"] == words and not chat["turns"][-1]["answer"]:
+            chat["turns"].pop()
+        hold(chat, words, say)
     except Stopped:
         say(kind="note", text="Stopped.", bad=False)
     except Trouble as trouble:
