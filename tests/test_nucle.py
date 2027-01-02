@@ -149,11 +149,13 @@ if __name__ == "__main__":
         assert firsts and all("Process water flow = 12" in f and "Heat duty" not in f and "You do not see their results yet" in f for f in firsts), firsts[0][-900:]
         last = [q["messages"][-1]["content"] for q in seen if q["messages"][0]["content"].startswith("You are the checking")][-1]; assert "What their design gave in the software" in last and "Heat duty" in last
         assert e[0]["steps"][1] == "Configure the design in the plant simulator with the heat exchanger model and\nNucle parts", e[0]["steps"]
-        words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"by Nucle" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
+        words = json.dumps(d["show"]); assert "Nucle" in words and "UEI" not in json.dumps(e) and b"Not for construction" in base64.b64decode(next(f for f in d["files"] if f["name"].endswith(".dxf"))["data"])
         named = {s["name"] for s in d["show"] if s["kind"] in ("result", "step")} | {i["name"] for i in d["inputs"]}; assert {"Heat duty", "Shell diameter", "Tube length"} <= named, sorted(named)
         # A whole building, with a check for every part that was asked for, whose sizes can be changed on the drawing
         four, e = follow(ask("a school. Design the slabs, beams, columns, stairs and foundation.", token("civ"))); d = next(x for x in e if x["kind"] == "design"); checks = [i for i in d["show"] if i["kind"] == "check"]
         assert len(checks) > 18 and all(i["passed"] for i in checks) and sum(x["kind"] == "design" for x in e) == 1 and {"storey_height", "column_size", "slab_thickness"} <= {t.get("i") for s in d["show"] if s["kind"] == "sheet" for t in s["items"]}, [i["name"] for i in checks if not i["passed"]]
+        plans = [s for s in d["show"] if s["kind"] == "sheet"]; marks = {t["s"] for s in plans for t in s["items"] if t["t"] == "text"}
+        assert len(plans) >= 11 and {"ENTRANCE", "CORRIDOR", "UP", "GROUND FLOOR PLAN", "Scale 1:100", "FRONT ELEVATION", "C1", "01", "+3.500"} <= marks and any("-01" in m for m in marks), [s["title"] for s in plans]
         # Something that was only drawn becomes a design whose sizes can be changed on the drawing
         three, e = follow(ask("just a picture", token("dee"))); d = next(x for x in e if x["kind"] == "design"); keys = {i["key"]: i for i in d["inputs"]}
         assert {i["name"] for i in d["inputs"]} == {"Inner radius", "Wall", "Inside pressure", "Length"} and keys["wall"]["unit"] == "mm", d["inputs"]

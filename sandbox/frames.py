@@ -464,7 +464,7 @@ class FrameResult:
         lo, hi = pts.min(0), pts.max(0)
         wide, tall = hi[0] - lo[0], hi[2] - lo[2]
         pad = 0.16 * max(wide, tall, 1)
-        v = sheet.view("Elevation", (lo[0] - pad, lo[2] - pad * 1.2, hi[0] + pad, hi[2] + pad * 1.3), box=(30, 34, 292, 276) if tall > 0.05 * wide else (22, 90, 292, 230))
+        v = sheet.view("Elevation", (lo[0] - pad, lo[2] - pad * 1.2, hi[0] + pad, hi[2] + pad * 1.3), box=(30, 34, 292, 276) if tall > 0.05 * wide else (22, 90, 292, 230), unit="m")
         big = max(wide, tall)
         for n, m in f.members.items():
             a, b, R = f.nodes[m["a"]], f.nodes[m["b"]], f._axes(m)

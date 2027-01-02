@@ -9,6 +9,7 @@ LAYERS = {"steel": ("#10291d", .45), "outline": ("#10291d", .45), "thin": ("#547
 FILLS = {"mint": "#c4f2d1", "sky": "#cfe5ff", "butter": "#fff0b3", "peach": "#ffdcc7", "lilac": "#e6dcff", "rose": "#ffd6dc", "paper": "#ffffff", "ink": "currentColor"}
 
 
+SCALES = [.1, .2, .5, 1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 20000, 25000, 50000, 100000]  # Usual scales of drawings: 1:100, 1:150 and so on.
 TEXT = 1.55  # Letters are drawn this much larger than their nominal size, so the sheet can be read on a screen.
 
 
@@ -89,8 +90,9 @@ def tidy(items, notes=(0, 0)):
 class Sheet:
     """Everything here is in millimetres from the bottom left of a 420 by 297 sheet."""
 
-    def __init__(self, title):
+    def __init__(self, title, project="", ticks=False):
         self.title, self.items, self.notes, self.views, self.free, self.about = uei._short(title, 90), [], [], [], False, {}
+        self.project, self.scales, self.names, self.ticks = uei._short(project, 60), [], [], ticks  # ticks: dimension lines end in strokes, as on drawings of buildings, instead of arrows.
 
     def add(self, **item):
         uei._need(len(self.items) < 6000, "the drawing has too many lines")
@@ -127,12 +129,17 @@ class Sheet:
         for e, f in ((p, u), (q, v)):
             self.poly([(e[0] + n[0] * s, e[1] + n[1] * s), (f[0] + n[0] * s, f[1] + n[1] * s)], "dim", closed=False)
         mid = ((u[0] + v[0]) / 2, (u[1] + v[1]) / 2)
-        self.arrow(*mid, *u, "dim", 1.8)
-        self.arrow(*mid, *v, "dim", 1.8)
+        if self.ticks:
+            self.poly([u, v], "dim", closed=False)
+            for e in (u, v):
+                self.poly([(e[0] + math.cos(a + math.pi / 4) * t, e[1] + math.sin(a + math.pi / 4) * t) for t in (-1.1, 1.1)], "outline", closed=False)
+        else:
+            self.arrow(*mid, *u, "dim", 1.8)
+            self.arrow(*mid, *v, "dim", 1.8)
         turn = math.degrees(a)
         turn = turn - 180 if turn > 91 else turn + 180 if turn < -89 else turn
         r = math.radians(turn)
-        self.text(mid[0] - math.sin(r) * 1.1, mid[1] + math.cos(r) * 1.1, text, 3, "middle", "dim", input, turn)
+        self.text(mid[0] - math.sin(r) * 1.1, mid[1] + math.cos(r) * 1.1, text, 2.1 if self.ticks else 3, "middle", "dim", input, turn)
         self.items[-1].update(u=[round(float(c), 2) for c in u], v=[round(float(c), 2) for c in v])  # So that it can be dragged on the page.
 
     def place(self, title, box, x0, y0, scale, axes=("across", "up")):
@@ -140,9 +147,33 @@ class Sheet:
         if len(self.views) < 20:
             self.views.append({"title": uei._short(title or "", 60), "box": [round(float(c), 2) for c in box], "x": round(float(x0), 4), "y": round(float(y0), 4), "k": float(scale), "axes": list(axes)})
 
-    def view(self, title, window, box):
-        """An area of the sheet that shows a part of the real world. window and box are (left, bottom, right, top)."""
-        return View(self, title, window, box)
+    def view(self, title, window, box, unit=None, scale=None):
+        """An area of the sheet that shows a part of the real world. window and box are (left, bottom, right, top).
+        With unit="m" or "mm", the unit of the window, it is drawn to a usual scale such as 1:50, which is written below it with the title. scale=50 asks for that one."""
+        return View(self, title, window, box, unit, scale)
+
+    def hatch(self, points, gap=1.6, angle=45, part=None):
+        """Slanted lines inside a shape, which show that it is cut. points are in millimetres on the sheet."""
+        a = math.radians(angle)
+        turn = [(x * math.cos(a) + y * math.sin(a), y * math.cos(a) - x * math.sin(a)) for x, y in points]
+        low, high = min(p[1] for p in turn), max(p[1] for p in turn)
+        for k in range(math.ceil(low / gap), min(math.floor(high / gap), math.ceil(low / gap) + 400) + 1):
+            v = k * gap + 1e-6
+            hits = sorted(p[0] + (v - p[1]) / (q[1] - p[1]) * (q[0] - p[0]) for p, q in zip(turn, turn[1:] + turn[:1]) if (p[1] > v) != (q[1] > v))
+            for u, w in zip(hits[::2], hits[1::2]):
+                self.poly([(c * math.cos(a) - v * math.sin(a), c * math.sin(a) + v * math.cos(a)) for c in (u, w)], "thin", closed=False, part=part)
+
+    def concrete(self, x, y, w, h, part=None):
+        """The usual sign for concrete that is cut: dots and small triangles in a rectangle in millimetres on the sheet."""
+        import random
+        pick = random.Random(7)
+        for k in range(int(min(140, w * h / 9))):
+            a, b = x + .5 + pick.random() * max(0, w - 1), y + .5 + pick.random() * max(0, h - 1)
+            if k % 4 == 0 and h > 2.4 and w > 2.4:
+                a, b, t = min(max(a, x + 1), x + w - 1), min(max(b, y + 1), y + h - 1), pick.random() * 2
+                self.poly([(a + .75 * math.cos(t + c * 2.1), b + .75 * math.sin(t + c * 2.1)) for c in range(3)], "thin", part=part)
+            else:
+                self.circle(a, b, .12, "thin", "ink", part=part)
 
     @staticmethod
     def nice(size, room):
@@ -155,15 +186,31 @@ class Sheet:
 
     def done(self, name=None, keep=True):
         """Finish the drawing: add the frame and title block, show it and save a DXF."""
+        for x, y, wide, title, scale in self.names:  # The names of the views, below everything that belongs to them.
+            lines = [[*q, q[1], q[0]] if len(q) == 2 else q for i in self.items if i["t"] == "poly" for q in ([i["p"][k:k + 2] for k in range(len(i["p"]) - 1)])] + [_box(i)[0] for i in self.items if i["t"] == "text"]
+            for down in range(0, 30):
+                block = [(x - wide / 2, y - down - 7), (x + wide / 2, y - down - 7), (x + wide / 2, y - down + 4.5), (x - wide / 2, y - down + 4.5)]
+                if y - down - 7 < 12 or all(_apart(block, q) for q in lines):
+                    break
+            else:
+                down = 0
+            if y - down - 7 < 12:
+                down = 0
+            self.text(x, y - down, title, 2.7 * .86, "middle", bold=True)
+            self.line(x - wide / 2, y - down - 1.5, x + wide / 2, y - down - 1.5, layer="outline")
+            self.text(x, y - down - 5.4, scale, 1.8, "middle")
         if uei.BRAND == "Nucle" and not self.free:
             self.lost = tidy(self.items, (max((2.5 * TEXT * .5 * len(n) for n in self.notes[:5]), default=0), 6 * len(self.notes[:5])))
             self.items.sort(key=lambda i: i["t"] == "text")  # Labels lie on top of the lines.
         ink, drawn = "outline", len(self.items)
         self.poly([(10, 10), (410, 10), (410, 287), (10, 287)], ink)
         self.poly([(250, 10), (410, 10), (410, 28), (250, 28)], ink, "mint")
-        self.text(254, 19.6, self.title, 3.6 if len(self.title) < 34 else 3.6 * 34 / len(self.title), bold=True)
-        self.text(254, 13, f"Preliminary design by {uei.BRAND}. Not for construction.", 2.3)
-        self.text(406, 19.6, uei.BRAND, 3.6, "end", bold=True)
+        if uei.BRAND == "Nucle":
+            self._block()
+        else:
+            self.text(254, 19.6, self.title, 3.6 if len(self.title) < 34 else 3.6 * 34 / len(self.title), bold=True)
+            self.text(254, 13, f"Preliminary design by {uei.BRAND}. Not for construction.", 2.3)
+            self.text(406, 19.6, uei.BRAND, 3.6, "end", bold=True)
         for i, n in enumerate(self.notes[:5]):
             self.text(15, 14 + 6 * (len(self.notes[:5]) - 1 - i), n, 2.5)
         for i in self.items[drawn:]:
@@ -172,6 +219,38 @@ class Sheet:
         if not keep:
             return self._dxf()
         uei._keep(f"{name or self.title}.dxf".replace(" ", "_"), self._dxf())
+
+    def _block(self):
+        """The title block and the frame with its letters and numbers, as on the drawings of an engineering office."""
+        import datetime
+        self.rect(5, 5, 410, 287, layer="thin")
+        for k in range(8):
+            x = 10 + 50 * k
+            for y in (5, 287):
+                if k:
+                    self.line(x, y, x, y + 5, layer="thin")
+                self.text(x + 25, y + 1.6, str(k + 1), 1.6, "middle")
+        for k in range(6):
+            y = 10 + 277 / 6 * k
+            for x in (5, 410):
+                if k:
+                    self.line(x, y, x + 5, y, layer="thin")
+                self.text(x + 2.5, y + 277 / 12 - 1, "FEDCBA"[k], 1.6, "middle")
+        for x in (338, 388):
+            self.line(x, 10, x, 28, layer="outline")
+        for y in (16, 22):
+            self.line(250, y, 388, y, layer="thin")
+        fit = lambda words, room, size: min(size, room / (.56 * TEXT * max(1, len(words))))
+        number = sum(i["kind"] == "sheet" for i in uei._show) + 1
+        scale = ", ".join(dict.fromkeys(self.scales)) if 0 < len(set(self.scales)) <= 2 else "As shown" if self.scales else "Not to scale" if self.free else "-"
+        rows = [(250, 84, 15, (("Project", self.project or self.title.split(",")[0]), ("Drawing", self.title), ("Status", "Preliminary. Not for construction."))), (338, 47, 11, (("No.", f"{number:02d}"), ("Scale", scale), ("Date", f"{datetime.date.today():%d.%m.%Y}")))]
+        for x, wide, tab, lines in rows:
+            for k, (name, words) in enumerate(lines):
+                y = 23.6 - 6 * k
+                self.text(x + 1.8, y, name, 1.5)
+                self.text(x + tab, y, words, fit(words, wide - tab, 2.1), bold=name == "Drawing")
+        self.text(399, 20, uei.BRAND, 3, "middle", bold=True)
+        self.text(399, 14, "A3", 1.9, "middle")
 
     def _dxf(self):
         import ezdxf
@@ -194,11 +273,25 @@ class Sheet:
 
 
 class View:
-    def __init__(self, sheet, title, window, box):
+    def __init__(self, sheet, title, window, box, unit=None, scale=None):
         self.sheet = sheet
         (l, b, r, t), (L, B, R, T) = window, box
         uei._need(r > l and t > b, "a view needs a window with some width and height")
         self.scale = min((R - L) / (r - l), (T - B - 9) / (t - b))
+        if unit and uei.BRAND == "Nucle":
+            uei._need(unit in ("m", "mm"), 'unit must be "m" or "mm"')
+            real = 1000 if unit == "m" else 1
+            self.ratio = scale or next((n for n in SCALES if real / n <= self.scale * 1.0001), SCALES[-1])
+            self.scale = real / self.ratio
+            words = f"{self.ratio:g}" if self.ratio >= 1 else ""
+            words = f"1:{words}" if words else f"{1 / self.ratio:g}:1"
+            sheet.scales.append(words)
+            self.x0, self.y0 = (L + R) / 2 - (l + r) / 2 * self.scale, (B + 11 + T) / 2 - (b + t) / 2 * self.scale
+            sheet.place(title, box, self.x0, self.y0, self.scale)
+            if title:
+                x, y, wide = (L + R) / 2, self.y0 + b * self.scale - 5.5, .56 * 2.7 * TEXT * len(title)
+                sheet.names.append((x, y, wide, title.upper(), f"Scale {words}"))
+            return
         self.x0, self.y0 = (L + R) / 2 - (l + r) / 2 * self.scale, (B + T - 9) / 2 - (b + t) / 2 * self.scale
         sheet.place(title, box, self.x0, self.y0, self.scale)
         if title:
@@ -218,6 +311,12 @@ class View:
 
     def circle(self, x, y, r, **style):
         self.sheet.circle(*self.at(x, y), r * self.scale, **style)
+
+    def hatch(self, points, **style):
+        self.sheet.hatch([self.at(*p) for p in points], **style)
+
+    def concrete(self, x, y, w, h, **style):
+        self.sheet.concrete(*self.at(x, y), w * self.scale, h * self.scale, **style)
 
     def arc(self, x, y, r, start, end, **style):
         n = max(6, round(abs(end - start) / 8))

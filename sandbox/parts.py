@@ -293,6 +293,11 @@ HELD,1,3
         gap = 34
         scale = min((392 - gap * 3) / (size[A] + size[C]), (262 - gap * 3) / (size[B] + size[C]))
         scale = min(scale, 0.62 * 262 / size[B], 0.62 * 392 / size[A])
+        if uei.BRAND == "Nucle":  # A usual scale, such as 1:10.
+            from sheets import SCALES
+            ratio = next((n for n in SCALES if 1000 / n <= scale * 1.0001), SCALES[-1])
+            scale = 1000 / ratio
+            s.scales.append(f"1:{ratio:g}" if ratio >= 1 else f"{1 / ratio:g}:1")
         w, d, h = size[A] * scale, size[C] * scale, size[B] * scale
         left, low = 14 + gap, 34 + gap
         if (d + low + gap + h) < 240:
@@ -318,6 +323,10 @@ HELD,1,3
                         s.poly([(x0 + (e[a] - self.low[a] + across[0] * k) * scale, y0 + (e[b] - self.low[b] + across[1] * k) * scale) for e in (p, q)], "hidden" if dash else "outline", closed=False, part="hole" if dash else None)
             sizes_here = {}
             for p, q, u, r, dash in self.sides:
+                if uei.BRAND == "Nucle" and abs(u[a]) + abs(u[b]) < 1e-6:  # Center lines through everything round.
+                    cx, cy, far = x0 + (p[a] - self.low[a]) * scale, y0 + (p[b] - self.low[b]) * scale, r * scale + 2.5
+                    s.line(cx - far, cy, cx + far, cy, layer="center")
+                    s.line(cx, cy - far, cx, cy + far, layer="center")
                 if dash and abs(u[a]) + abs(u[b]) < 1e-6:
                     sizes_here.setdefault(round(r, 6), []).append(p)
             for k, (r, at) in enumerate(sizes_here.items()):  # Name each hole size once, beside the lowest hole.

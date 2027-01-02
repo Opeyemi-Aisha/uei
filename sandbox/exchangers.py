@@ -332,7 +332,7 @@ class ShellAndTube:
         D, L, w = self.D, self.tube_length, max(self.wall, 0.006)
         s = uei.sheet(title)
         head = max(0.45 * D, 0.2)
-        v = s.view("Side view, shell cut open", (-head - .1 * L, -1.55 * D, L + head + .2 * L, 1.35 * D), box=(16, 148, 406, 284))
+        v = s.view("Side view, shell cut open", (-head - .1 * L, -1.55 * D, L + head + .2 * L, 1.35 * D), box=(16, 148, 406, 284), unit="m")
         R = D / 2
         thick = max(w, 0.5 / v.scale)
         v.rect(0, -R - thick, L, thick, layer="steel", fill="mint", part="shell")
@@ -383,7 +383,7 @@ class ShellAndTube:
         if self.baffles > 1:
             a = self.end + (self.baffles // 2 - 1) * self.spacing if self.baffles > 2 else self.end
             v.dim((a, -R), (a + self.spacing, -R), -9, f"{self.spacing * 1000:.0f}", input=k.get("baffles"))
-        c = s.view(f"Tube layout, {self.count} tubes", (-.56 * D, -.56 * D, .56 * D, .56 * D), box=(20, 34, 140, 150))
+        c = s.view(f"Tube layout, {self.count} tubes", (-.56 * D, -.56 * D, .56 * D, .56 * D), box=(20, 34, 140, 150), unit="m")
         c.circle(0, 0, R + thick, layer="steel", fill="mint", part="shell")
         c.circle(0, 0, R, layer="steel", fill="paper", part="shell")
         colors = ("peach", "sky", "butter", "lilac", "mint", "rose")
@@ -393,7 +393,7 @@ class ShellAndTube:
         half = math.sqrt(max(R * R - cut * cut, 0))
         c.line(-half, cut, half, cut, layer="hidden")
         c.text(half * .7, cut, f"baffle cut {self.baffle_cut:.0%}", 0, 1.6, size=2.1, layer="dim", input=k.get("cut"), anchor="middle")
-        pit = s.view("Tube spacing", (-1.4 * self.pitch, -1.1 * self.pitch, 1.4 * self.pitch, 1.1 * self.pitch), box=(150, 70, 226, 146))
+        pit = s.view("Tube spacing", (-1.4 * self.pitch, -1.1 * self.pitch, 1.4 * self.pitch, 1.1 * self.pitch), box=(150, 70, 226, 146), unit="m")
         o = {30: [(0, 0), (1, 0), (.5, .866)], 90: [(0, 0), (1, 0), (0, 1), (1, 1)], 45: [(0, 0), (.707, .707), (-.707, .707), (0, 1.414)]}[self.layout]
         mx, my = sum(a for a, _ in o) / len(o), sum(b for _, b in o) / len(o)
         q = [((a - mx) * self.pitch, (b - my) * self.pitch) for a, b in o]

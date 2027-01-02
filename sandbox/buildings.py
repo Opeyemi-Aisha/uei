@@ -91,16 +91,17 @@ def _bars(As, b, cover, link, layers=3, least=2):
 class Building:
     """A building on a grid. x and y are the distances between the grid lines, heights the storey heights from the ground up.
     open_spaces: [{"storey": 1, "x": (from, to), "y": (from, to)}] have no columns inside. Storey 1 is at the ground.
-    corridor: {"x" or "y": (from, to)} carries corridor_load. stairs: {"x": (from, to), "y": (from, to)}. Sizes that are not given are searched for."""
+    corridor: {"x" or "y": (from, to)} carries corridor_load. stairs: {"x": (from, to), "y": (from, to)}. Sizes that are not given are searched for.
+    rooms: [{"storey": 1, "name": "Library", "x": (from, to), "y": (from, to)}] are drawn with walls and doors. Without them, rooms with the name `use` are set out along the corridor."""
 
     def __init__(self, x, y, heights, open_spaces=(), floor=3.0, roof=1.5, corridor=None, corridor_load=None, finishes=1.5, partitions=1.0, facade=3.0, wind=0.0, wind_is="basic", soil=None, water=None,
                  fck=30, fyk=500, cover=None, fire=60, sag=250, sway=500, headroom=2.4, open_headroom=2.7, stairs=None, slab=None, beam_width=None, beam_depth=None, long_beam_depth=None, column=None, foundation=None,
-                 foundation_thickness=None, over_open=None, title="Reinforced concrete building"):
+                 foundation_thickness=None, over_open=None, rooms=None, use="Room", title="Reinforced concrete building"):
         uei._need(len(x) >= 1 and len(y) >= 1 and len(heights) >= 1, "give the distances between grid lines along x and y, and the storey heights")
         uei._need((len(x) + 1) * (len(y) + 1) * len(heights) <= 700, "this building has too many columns for this engine. Model one part between two joints")
         uei._need(fire in FIRE, f"fire must be one of {', '.join(map(str, FIRE))} minutes")
         uei._need(wind_is in ("basic", "gust"), 'wind_is must be "basic" (the 10 minute mean in open country, as in Eurocode 1) or "gust" (the highest speed that hits the building)')
-        self.title = title
+        self.title, self.rooms, self.use, self.hall_names = title, rooms, use, [str(z.get("name", "Hall")) for z in open_spaces]
         KEYS.clear()
         _mine[:] = [(i["value"], str(i["unit"]), i["key"]) for i in uei._inputs]
         old = [np.concatenate([[0], np.cumsum(v)]) for v in (x, y)]
@@ -189,7 +190,7 @@ class Building:
         report(self, self.best)
 
     def drawing(self):
-        from building_views import drawing
+        from building_drawings import drawing
         drawing(self, self.best)
 
     def show(self):

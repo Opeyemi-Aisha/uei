@@ -128,10 +128,10 @@ def sketch(title, shapes):
     _add({"kind": "sketch", "title": _short(title), "shapes": out})
 
 
-def sheet(title):
+def sheet(title, project="", ticks=False):
     """A drawing sheet, A3 in millimetres. See sheets.Sheet."""
     from sheets import Sheet
-    return Sheet(title)
+    return Sheet(title, project, ticks)
 
 
 def flowsheet(title, units, streams, instruments=(), notes=(), about=None):
